@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, Buffer, BufferDescriptor, BufferUsages,
@@ -55,20 +55,49 @@ impl WgpuLinear {
         input: &Buffer,
         output: &Buffer,
     ) -> Result<Self> {
-        let rows = tensor.rows();
-        let cols = tensor.cols();
-        let row_bytes = tensor.info.byte_len / rows;
+        Self::new_fused(core, model, &[tensor], input, output)
+    }
+
+    pub(super) fn new_fused(
+        core: Arc<WgpuCore>,
+        model: &HunyuanDense,
+        tensors: &[&QuantTensor],
+        input: &Buffer,
+        output: &Buffer,
+    ) -> Result<Self> {
+        let first = tensors
+            .first()
+            .context("fused linear requires at least one tensor")?;
+        let cols = first.cols();
+        let quant = first.quant();
+        let row_bytes = first.info.byte_len / first.rows();
+        let mut rows = 0usize;
+        let mut data = Vec::new();
+        for tensor in tensors {
+            if tensor.cols() != cols
+                || tensor.quant() != quant
+                || tensor.info.byte_len / tensor.rows() != row_bytes
+            {
+                anyhow::bail!("fused linear tensors must share shape and quantization");
+            }
+            rows += tensor.rows();
+            data.extend_from_slice(model.tensor_data(tensor));
+        }
         let rows_per_chunk = (MAX_WEIGHT_CHUNK / row_bytes).max(1).min(rows);
-        let data = model.tensor_data(tensor);
+        let activation_len = if matches!(quant, QuantType::F32 | QuantType::F16) {
+            cols
+        } else {
+            (cols / quant.block_len()) * (quant.block_len() + 1)
+        };
         let activation = storage_buffer(
             &core.device,
             "hy-mt3-activation",
-            cols * 4,
+            activation_len * 4,
             BufferUsages::COPY_DST,
         );
         let activation_params_data = ActivationParams {
             cols: cols as u32,
-            block_len: tensor.quant().block_len() as u32,
+            block_len: quant.block_len() as u32,
         };
         let activation_params = core.device.create_buffer(&BufferDescriptor {
             label: Some("hy-mt3-activation-params"),
@@ -101,10 +130,10 @@ impl WgpuLinear {
         });
         let activation_pipeline = core
             .activation_pipelines
-            .get(&tensor.quant())
+            .get(&quant)
             .expect("activation pipeline")
             .clone();
-        let activation_blocks = (cols / tensor.quant().block_len()) as u32;
+        let activation_blocks = (cols / quant.block_len()) as u32;
         let mut chunks = Vec::new();
         for row_start in (0..rows).step_by(rows_per_chunk) {
             let chunk_rows = rows_per_chunk.min(rows - row_start);
@@ -122,7 +151,7 @@ impl WgpuLinear {
                 cols: cols as u32,
                 rows: chunk_rows as u32,
                 row_offset: row_start as u32,
-                block_bytes: tensor.quant().block_bytes() as u32,
+                block_bytes: quant.block_bytes() as u32,
             };
             let params = core.device.create_buffer(&BufferDescriptor {
                 label: Some("hy-mt3-linear-params"),
@@ -161,7 +190,7 @@ impl WgpuLinear {
             chunks.push(GpuChunk {
                 row_start,
                 rows: chunk_rows,
-                quant: tensor.quant(),
+                quant,
                 params,
                 weight,
                 bind_group,
@@ -188,7 +217,12 @@ impl WgpuLinear {
                     .expect("linear pipeline"),
             );
             pass.set_bind_group(0, &chunk.bind_group, &[]);
-            pass.dispatch_workgroups(chunk.rows as u32, 1, 1);
+            let groups = if chunk.quant == QuantType::Q8_0 {
+                (chunk.rows as u32).div_ceil(2)
+            } else {
+                chunk.rows as u32
+            };
+            pass.dispatch_workgroups(groups, 1, 1);
         }
     }
 }

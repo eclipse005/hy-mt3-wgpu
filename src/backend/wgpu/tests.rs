@@ -41,7 +41,7 @@ fn read_f32(core: &WgpuCore, buffer: &Buffer) -> Vec<f32> {
 #[test]
 #[ignore = "requires a wgpu adapter"]
 fn rope_norm_matches_cpu() {
-    let core = Arc::new(WgpuCore::new(None, 64, 8, 10000.0).unwrap());
+    let core = Arc::new(WgpuCore::new(None, 64, 8, 4, 10000.0).unwrap());
     let heads = 4usize;
     let dim = 8usize;
     let input: Vec<f32> = (0..heads * dim)
@@ -75,7 +75,7 @@ fn rope_norm_matches_cpu() {
     let mut encoder = core.device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
-        op.record(&mut pass, (input.len() as u32).div_ceil(64));
+        op.record(&mut pass, heads as u32);
     }
     core.queue.submit([encoder.finish()]);
     let actual = read_f32(&core, &output_buffer);
@@ -99,7 +99,7 @@ fn rope_norm_matches_cpu() {
 #[test]
 #[ignore = "requires a wgpu adapter"]
 fn attention_matches_cpu() {
-    let core = Arc::new(WgpuCore::new(None, 64, 4, 10000.0).unwrap());
+    let core = Arc::new(WgpuCore::new(None, 64, 4, 2, 10000.0).unwrap());
     let dim = 4usize;
     let heads = 2usize;
     let kv_heads = 1usize;
@@ -155,7 +155,7 @@ fn attention_matches_cpu() {
     let mut encoder = core.device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
-        op.record(&mut pass, (query.len() as u32).div_ceil(64));
+        op.record(&mut pass, heads as u32);
     }
     core.queue.submit([encoder.finish()]);
     let actual = read_f32(&core, &output_buffer);
@@ -263,6 +263,64 @@ fn forward_token_matches_cpu() {
 
 #[test]
 #[ignore = "requires a local GGUF and a wgpu adapter"]
+fn q8_linear_microbenchmark() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q8_0.gguf").unwrap();
+    let core = Arc::new(
+        WgpuCore::new(
+            None,
+            64,
+            128,
+            model.config.head_count,
+            model.config.rope_theta,
+        )
+        .unwrap(),
+    );
+    for tensor in [&model.layers[0].q, &model.token_embd] {
+        let input = vec![0.01f32; tensor.cols()];
+        let input_buffer = f32_buffer(&core, &input);
+        let output_buffer = storage_buffer(
+            &core.device,
+            "bench-output",
+            tensor.rows() * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let linear =
+            WgpuLinear::new(core.clone(), &model, tensor, &input_buffer, &output_buffer).unwrap();
+        for _ in 0..2 {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                linear.record(&mut pass);
+            }
+            core.queue.submit([encoder.finish()]);
+            core.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                linear.record(&mut pass);
+            }
+            core.queue.submit([encoder.finish()]);
+            core.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        println!(
+            "{} {}x{}: {:.3} ms",
+            tensor.info.name,
+            tensor.rows(),
+            tensor.cols(),
+            started.elapsed().as_secs_f64() * 200.0
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a local GGUF and a wgpu adapter"]
 fn linear_matches_cpu_dequantized_reference() {
     for (path, name) in [
         (
@@ -298,7 +356,7 @@ fn linear_matches_cpu_dequantized_reference() {
         let input: Vec<f32> = (0..tensor.cols())
             .map(|i| ((i * 37 % 101) as f32 - 50.0) / 23.0)
             .collect();
-        let core = Arc::new(WgpuCore::new(None, 64, 128, 11158840.0).unwrap());
+        let core = Arc::new(WgpuCore::new(None, 64, 128, 32, 11158840.0).unwrap());
         let input_buffer = storage_buffer(
             &core.device,
             "test-input",

@@ -33,6 +33,7 @@ fn quantize_activation(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     let block = group.x;
     let length = params.block_len;
     let base = block * length;
+    let packed_base = block * (length + 1u);
     var amax = 0.0;
     var max_value = 0.0;
     if (QTYPE == 8u) {{
@@ -70,11 +71,19 @@ fn quantize_activation(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
         }}
     }}
     workgroupBarrier();
-    for (var j = lane; j < length; j += 64u) {{
-        var value = bitcast<f32>(input[base + j]);
-        if (QTYPE == 8u) {{ value = f32(i32(round(value * shared_id))) * shared_d; }}
-        else if (QTYPE != 0u && QTYPE != 1u) {{ value = f32(min(nearest_int(value * shared_id), 127)) * shared_d; }}
-        output[base + j] = bitcast<u32>(value);
+    if (QTYPE == 0u || QTYPE == 1u) {{
+        for (var j = lane; j < length; j += 64u) {{
+            output[base + j] = input[base + j];
+        }}
+    }} else {{
+        if (lane == 0u) {{ output[packed_base] = bitcast<u32>(shared_d); }}
+        for (var j = lane; j < length; j += 64u) {{
+            let value = bitcast<f32>(input[base + j]);
+            var q = 0;
+            if (QTYPE == 8u) {{ q = i32(round(value * shared_id)); }}
+            else {{ q = min(nearest_int(value * shared_id), 127); }}
+            output[packed_base + 1u + j] = bitcast<u32>(q);
+        }}
     }}
 }}
 "#

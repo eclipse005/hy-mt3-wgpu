@@ -102,10 +102,24 @@ impl Sampler {
             }
         }
 
+        if self.config.temperature == 0.0 {
+            let token = candidates
+                .iter()
+                .max_by(|a, b| a.logit.total_cmp(&b.logit).then_with(|| b.id.cmp(&a.id)))
+                .expect("non-empty candidates")
+                .id;
+            self.push(token);
+            return Ok(token);
+        }
+
         if self.config.top_k > 0 && self.config.top_k < candidates.len() {
+            let count = self.config.top_k;
+            candidates.select_nth_unstable_by(count - 1, |a, b| {
+                b.logit.total_cmp(&a.logit).then_with(|| a.id.cmp(&b.id))
+            });
+            candidates.truncate(count);
             candidates
                 .sort_unstable_by(|a, b| b.logit.total_cmp(&a.logit).then_with(|| a.id.cmp(&b.id)));
-            candidates.truncate(self.config.top_k);
         }
 
         if self.config.top_p < 1.0 {
@@ -124,9 +138,7 @@ impl Sampler {
             candidates.truncate(keep);
         }
 
-        if self.config.temperature == 0.0 || candidates.len() == 1 {
-            candidates
-                .sort_unstable_by(|a, b| b.logit.total_cmp(&a.logit).then_with(|| a.id.cmp(&b.id)));
+        if candidates.len() == 1 {
             let token = candidates[0].id;
             self.push(token);
             return Ok(token);

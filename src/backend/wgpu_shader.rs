@@ -151,22 +151,46 @@ fn dequant(row: u32, block: u32, lane: u32) -> f32 {{
 
 @compute @workgroup_size(64, 1, 1)
 fn linear(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {{
-    let row = group.x;
+    let rows_per_group = select(1u, 2u, QTYPE == 8u);
+    let lanes_per_row = select(64u, 32u, QTYPE == 8u);
+    let row = group.x * rows_per_group + lane / lanes_per_row;
+    let lane_in_row = lane % lanes_per_row;
     if (row >= params.rows) {{ return; }}
-    let length = block_len();
     var sum = 0.0;
-    for (var column = lane; column < params.cols; column += 64u) {{
-        let block = column / length;
-        let within = column % length;
-        sum += dequant(row, block, within) * bitcast<f32>(input[column]);
+    if (QTYPE == 8u) {{
+        let blocks = params.cols / 32u;
+        for (var block = lane_in_row; block < blocks; block += 32u) {{
+            let packed = block * 33u;
+            let activation_scale = bitcast<f32>(input[packed]);
+            let weight_base = (row * blocks + block) * 34u;
+            let weight_scale = half_to_f32(u32_at(weight_base) & 0xffffu);
+            var sumi = 0;
+            for (var j = 0u; j < 32u; j++) {{
+                sumi += signed_byte(byte_at(weight_base + 2u + j)) * i32(input[packed + 1u + j]);
+            }}
+            sum += f32(sumi) * weight_scale * activation_scale;
+        }}
+    }} else if (QTYPE == 0u || QTYPE == 1u) {{
+        for (var column = lane_in_row; column < params.cols; column += lanes_per_row) {{
+            sum += dequant(row, column, 0u) * bitcast<f32>(input[column]);
+        }}
+    }} else {{
+        let length = block_len();
+        for (var column = lane_in_row; column < params.cols; column += lanes_per_row) {{
+            let block = column / length;
+            let within = column % length;
+            let packed = block * (length + 1u);
+            let activation = f32(i32(input[packed + 1u + within])) * bitcast<f32>(input[packed]);
+            sum += dequant(row, block, within) * activation;
+        }}
     }}
     partial[lane] = sum;
     workgroupBarrier();
-    for (var stride = 32u; stride > 0u; stride >>= 1u) {{
-        if (lane < stride) {{ partial[lane] += partial[lane + stride]; }}
+    for (var stride = lanes_per_row / 2u; stride > 0u; stride >>= 1u) {{
+        if (lane_in_row < stride) {{ partial[lane] += partial[lane + stride]; }}
         workgroupBarrier();
     }}
-    if (lane == 0u) {{ output[params.row_offset + row] = bitcast<u32>(partial[0]); }}
+    if (lane_in_row == 0u) {{ output[params.row_offset + row] = bitcast<u32>(partial[lane]); }}
 }}
 "#
     );

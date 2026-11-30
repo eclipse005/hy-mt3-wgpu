@@ -5,9 +5,10 @@ use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{
     Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType, Buffer, BufferDescriptor,
-    BufferUsages, ComputePass, ComputePipeline, ComputePipelineDescriptor, Device,
-    DeviceDescriptor, Instance, InstanceDescriptor, PipelineLayoutDescriptor, Queue, ShaderSource,
+    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer,
+    BufferDescriptor, BufferUsages, ComputePass, ComputePipeline, ComputePipelineDescriptor,
+    Device, DeviceDescriptor, Instance, InstanceDescriptor, PipelineLayoutDescriptor, Queue,
+    ShaderSource,
 };
 
 use super::super::wgpu_activation;
@@ -76,6 +77,7 @@ pub(super) struct WgpuCore {
     pub(super) rope_table: Buffer,
     pub(super) scratch: Buffer,
     pub(super) scratch_rw: Buffer,
+    score: Buffer,
     pub(super) adapter_name: String,
 }
 
@@ -84,6 +86,7 @@ impl WgpuCore {
         adapter_name: Option<&str>,
         capacity: usize,
         head_dim: usize,
+        head_count: usize,
         rope_theta: f32,
     ) -> Result<Self> {
         let mut descriptor = InstanceDescriptor::new_without_display_handle();
@@ -178,7 +181,7 @@ impl WgpuCore {
             activation_pipelines.insert(quant, pipeline);
         }
 
-        let ops_layout = storage_layout(&device, "hy-mt3-ops-layout", 7, &[4, 5]);
+        let ops_layout = storage_layout(&device, "hy-mt3-ops-layout", 8, &[4, 5, 7]);
         let ops_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("hy-mt3-ops-pipeline-layout"),
             bind_group_layouts: &[Some(&ops_layout)],
@@ -251,6 +254,12 @@ impl WgpuCore {
             4096 * 4,
             BufferUsages::COPY_DST,
         );
+        let score = storage_buffer(
+            &device,
+            "hy-mt3-attention-scores",
+            head_count * capacity * 4,
+            BufferUsages::COPY_DST,
+        );
 
         device.poll(wgpu::PollType::wait_indefinitely())?;
         Ok(Self {
@@ -266,6 +275,7 @@ impl WgpuCore {
             rope_table,
             scratch,
             scratch_rw,
+            score,
             adapter_name: info.name,
         })
     }
@@ -279,6 +289,25 @@ impl WgpuCore {
         weight: &Buffer,
         output0: &Buffer,
         output1: &Buffer,
+    ) -> GpuOp {
+        self.op_bound(
+            entry,
+            params,
+            [
+                input0.as_entire_binding(),
+                input1.as_entire_binding(),
+                weight.as_entire_binding(),
+                output0.as_entire_binding(),
+                output1.as_entire_binding(),
+            ],
+        )
+    }
+
+    pub(super) fn op_bound(
+        &self,
+        entry: &'static str,
+        params: OpParams,
+        resources: [BindingResource; 5],
     ) -> GpuOp {
         let params_buffer = self.device.create_buffer(&BufferDescriptor {
             label: Some("hy-mt3-op-params"),
@@ -298,27 +327,31 @@ impl WgpuCore {
                 },
                 BindGroupEntry {
                     binding: 1,
-                    resource: input0.as_entire_binding(),
+                    resource: resources[0].clone(),
                 },
                 BindGroupEntry {
                     binding: 2,
-                    resource: input1.as_entire_binding(),
+                    resource: resources[1].clone(),
                 },
                 BindGroupEntry {
                     binding: 3,
-                    resource: weight.as_entire_binding(),
+                    resource: resources[2].clone(),
                 },
                 BindGroupEntry {
                     binding: 4,
-                    resource: output0.as_entire_binding(),
+                    resource: resources[3].clone(),
                 },
                 BindGroupEntry {
                     binding: 5,
-                    resource: output1.as_entire_binding(),
+                    resource: resources[4].clone(),
                 },
                 BindGroupEntry {
                     binding: 6,
                     resource: self.rope_table.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: self.score.as_entire_binding(),
                 },
             ],
         });

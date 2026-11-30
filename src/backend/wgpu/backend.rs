@@ -1,7 +1,7 @@
 use std::sync::{mpsc, Arc};
 
 use anyhow::{bail, Context, Result};
-use wgpu::{Buffer, BufferDescriptor, BufferUsages, MapMode};
+use wgpu::{BindingResource, Buffer, BufferDescriptor, BufferUsages, MapMode};
 
 use super::device::{storage_buffer, GpuOp, OpParams, WgpuCore};
 use super::kv::KvCache;
@@ -10,12 +10,9 @@ use crate::backend::Backend;
 use crate::model::HunyuanDense;
 
 struct GpuLayer {
-    q: WgpuLinear,
-    k: WgpuLinear,
-    v: WgpuLinear,
+    qkv: WgpuLinear,
     o: WgpuLinear,
-    gate: WgpuLinear,
-    up: WgpuLinear,
+    gate_up: WgpuLinear,
     down: WgpuLinear,
     kv: KvCache,
     rope_q: GpuOp,
@@ -33,15 +30,12 @@ pub(crate) struct WgpuBackend {
     initial_norm: GpuOp,
     pub(super) hidden: [Buffer; 2],
     pub(super) norm: Buffer,
-    query_raw: Buffer,
+    qkv: Buffer,
     query: Buffer,
-    key_raw: Buffer,
     key: Buffer,
-    value: Buffer,
     pub(super) attention: Buffer,
     projected: Buffer,
-    gate: Buffer,
-    up: Buffer,
+    gate_up: Buffer,
     activated: Buffer,
     logits: Buffer,
     readback: Buffer,
@@ -62,6 +56,7 @@ impl WgpuBackend {
             adapter_name,
             capacity,
             model.config.head_dim,
+            model.config.head_count,
             model.config.rope_theta,
         )?);
         let cfg = &model.config;
@@ -85,10 +80,10 @@ impl WgpuBackend {
             cfg.hidden_size * 4,
             BufferUsages::COPY_DST,
         );
-        let query_raw = storage_buffer(
+        let qkv = storage_buffer(
             &core.device,
-            "hy-mt3-query-raw",
-            cfg.query_size() * 4,
+            "hy-mt3-qkv",
+            (cfg.query_size() + cfg.kv_size() * 2) * 4,
             BufferUsages::COPY_DST,
         );
         let query = storage_buffer(
@@ -97,21 +92,9 @@ impl WgpuBackend {
             cfg.query_size() * 4,
             BufferUsages::COPY_DST,
         );
-        let key_raw = storage_buffer(
-            &core.device,
-            "hy-mt3-key-raw",
-            cfg.kv_size() * 4,
-            BufferUsages::COPY_DST,
-        );
         let key = storage_buffer(
             &core.device,
             "hy-mt3-key",
-            cfg.kv_size() * 4,
-            BufferUsages::COPY_DST,
-        );
-        let value = storage_buffer(
-            &core.device,
-            "hy-mt3-value",
             cfg.kv_size() * 4,
             BufferUsages::COPY_DST,
         );
@@ -127,16 +110,10 @@ impl WgpuBackend {
             cfg.hidden_size * 4,
             BufferUsages::COPY_DST,
         );
-        let gate = storage_buffer(
+        let gate_up = storage_buffer(
             &core.device,
-            "hy-mt3-gate",
-            cfg.feed_forward_size * 4,
-            BufferUsages::COPY_DST,
-        );
-        let up = storage_buffer(
-            &core.device,
-            "hy-mt3-up",
-            cfg.feed_forward_size * 4,
+            "hy-mt3-gate-up",
+            cfg.feed_forward_size * 2 * 4,
             BufferUsages::COPY_DST,
         );
         let activated = storage_buffer(
@@ -176,12 +153,21 @@ impl WgpuBackend {
         for (index, layer) in model.layers.iter().enumerate() {
             let current = 0;
             let next = 1;
-            let q = WgpuLinear::new(core.clone(), model, &layer.q, &norm, &query_raw)?;
-            let k = WgpuLinear::new(core.clone(), model, &layer.k, &norm, &key_raw)?;
-            let v = WgpuLinear::new(core.clone(), model, &layer.v, &norm, &value)?;
+            let qkv_linear = WgpuLinear::new_fused(
+                core.clone(),
+                model,
+                &[&layer.q, &layer.k, &layer.v],
+                &norm,
+                &qkv,
+            )?;
             let o = WgpuLinear::new(core.clone(), model, &layer.o, &attention, &projected)?;
-            let gate_linear = WgpuLinear::new(core.clone(), model, &layer.gate, &norm, &gate)?;
-            let up_linear = WgpuLinear::new(core.clone(), model, &layer.up, &norm, &up)?;
+            let gate_up_linear = WgpuLinear::new_fused(
+                core.clone(),
+                model,
+                &[&layer.gate, &layer.up],
+                &norm,
+                &gate_up,
+            )?;
             let down = WgpuLinear::new(core.clone(), model, &layer.down, &activated, &projected)?;
             let q_norm = weight_buffer(&core, &layer.q_norm);
             let k_norm = weight_buffer(&core, &layer.k_norm);
@@ -192,7 +178,9 @@ impl WgpuBackend {
                 .map(|next| &next.attn_norm)
                 .unwrap_or(&model.output_norm);
             let next_norm = weight_buffer(&core, next_norm_data);
-            let rope_q = core.op(
+            let q_bytes = cfg.query_size() * 4;
+            let kv_bytes = cfg.kv_size() * 4;
+            let rope_q = core.op_bound(
                 "rope_norm",
                 OpParams::new(
                     cfg.head_dim as u32 | ((cfg.head_count as u32) << 16),
@@ -201,13 +189,15 @@ impl WgpuBackend {
                     cfg.rope_theta.to_bits(),
                     cfg.rms_norm_eps.to_bits(),
                 ),
-                &query_raw,
-                &core.scratch,
-                &q_norm,
-                &query,
-                &core.scratch_rw,
+                [
+                    buffer_slice(&qkv, 0, q_bytes as u64),
+                    core.scratch.as_entire_binding(),
+                    q_norm.as_entire_binding(),
+                    query.as_entire_binding(),
+                    core.scratch_rw.as_entire_binding(),
+                ],
             );
-            let rope_k = core.op(
+            let rope_k = core.op_bound(
                 "rope_norm",
                 OpParams::new(
                     cfg.head_dim as u32 | ((cfg.kv_head_count as u32) << 16),
@@ -216,13 +206,23 @@ impl WgpuBackend {
                     cfg.rope_theta.to_bits(),
                     cfg.rms_norm_eps.to_bits(),
                 ),
-                &key_raw,
-                &core.scratch,
-                &k_norm,
-                &key,
-                &core.scratch_rw,
+                [
+                    buffer_slice(&qkv, q_bytes as u64, kv_bytes as u64),
+                    core.scratch.as_entire_binding(),
+                    k_norm.as_entire_binding(),
+                    key.as_entire_binding(),
+                    core.scratch_rw.as_entire_binding(),
+                ],
             );
-            let kv = KvCache::new(&core, cfg, capacity, &query, &key, &value, &attention)?;
+            let kv = KvCache::new(
+                &core,
+                cfg,
+                capacity,
+                &query,
+                &key,
+                buffer_slice(&qkv, (q_bytes + kv_bytes) as u64, kv_bytes as u64),
+                &attention,
+            )?;
             let residual_ffn = core.op(
                 "residual_norm",
                 OpParams::new(cfg.hidden_size as u32, cfg.rms_norm_eps.to_bits(), 0, 0, 0),
@@ -243,20 +243,23 @@ impl WgpuBackend {
             );
             let silu = core.op(
                 "silu_mul",
-                OpParams::new(cfg.feed_forward_size as u32, 0, 0, 0, 0),
-                &gate,
-                &up,
+                OpParams::new(
+                    cfg.feed_forward_size as u32,
+                    cfg.feed_forward_size as u32,
+                    0,
+                    0,
+                    0,
+                ),
+                &gate_up,
+                &core.scratch,
                 &core.scratch,
                 &activated,
                 &core.scratch_rw,
             );
             layers.push(GpuLayer {
-                q,
-                k,
-                v,
+                qkv: qkv_linear,
                 o,
-                gate: gate_linear,
-                up: up_linear,
+                gate_up: gate_up_linear,
                 down,
                 kv,
                 rope_q,
@@ -275,15 +278,12 @@ impl WgpuBackend {
             initial_norm,
             hidden,
             norm,
-            query_raw,
+            qkv,
             query,
-            key_raw,
             key,
-            value,
             attention,
             projected,
-            gate,
-            up,
+            gate_up,
             activated,
             logits,
             readback,
@@ -291,6 +291,14 @@ impl WgpuBackend {
             position: 0,
         })
     }
+}
+
+fn buffer_slice(buffer: &Buffer, offset: u64, size: u64) -> BindingResource<'_> {
+    BindingResource::Buffer(wgpu::BufferBinding {
+        buffer,
+        offset,
+        size: std::num::NonZero::new(size),
+    })
 }
 
 fn weight_buffer(core: &WgpuCore, values: &[f32]) -> Buffer {
@@ -346,12 +354,9 @@ impl Backend for WgpuBackend {
                 label: Some("hy-mt3-token-pass"),
                 timestamp_writes: None,
             });
-            self.initial_norm
-                .record(&mut pass, (cfg.hidden_size as u32).div_ceil(64));
+            self.initial_norm.record(&mut pass, 1);
             for layer in &self.layers {
-                layer.q.record(&mut pass);
-                layer.k.record(&mut pass);
-                layer.v.record(&mut pass);
+                layer.qkv.record(&mut pass);
                 layer.rope_q.set_params(
                     &self.core,
                     OpParams::new(
@@ -372,26 +377,17 @@ impl Backend for WgpuBackend {
                         cfg.rms_norm_eps.to_bits(),
                     ),
                 );
-                layer
-                    .rope_q
-                    .record(&mut pass, (cfg.query_size() as u32).div_ceil(64));
-                layer
-                    .rope_k
-                    .record(&mut pass, (cfg.kv_size() as u32).div_ceil(64));
+                layer.rope_q.record(&mut pass, cfg.head_count as u32);
+                layer.rope_k.record(&mut pass, cfg.kv_head_count as u32);
                 layer.kv.record(&mut pass, &self.core, position);
                 layer.o.record(&mut pass);
-                layer
-                    .residual_ffn
-                    .record(&mut pass, (cfg.hidden_size as u32).div_ceil(64));
-                layer.gate.record(&mut pass);
-                layer.up.record(&mut pass);
+                layer.residual_ffn.record(&mut pass, 1);
+                layer.gate_up.record(&mut pass);
                 layer
                     .silu
                     .record(&mut pass, (cfg.feed_forward_size as u32).div_ceil(64));
                 layer.down.record(&mut pass);
-                layer
-                    .residual_next
-                    .record(&mut pass, (cfg.hidden_size as u32).div_ceil(64));
+                layer.residual_next.record(&mut pass, 1);
             }
             self.output.record(&mut pass);
         }
