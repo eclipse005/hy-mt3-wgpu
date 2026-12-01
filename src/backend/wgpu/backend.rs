@@ -482,6 +482,7 @@ impl Backend for WgpuBackend {
             self.output.record(&mut pass);
             mark!();
         }
+        let _ = tick;
         let profile_len = labels.len() as u32;
         if let Some(profiler) = self.core.profiler.as_ref() {
             encoder.resolve_query_set(&profiler.queries, 0..profile_len + 1, &profiler.resolve, 0);

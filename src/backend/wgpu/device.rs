@@ -67,7 +67,6 @@ pub(super) struct Profiler {
     pub(super) queries: wgpu::QuerySet,
     pub(super) resolve: Buffer,
     pub(super) readback: Buffer,
-    pub(super) count: u32,
 }
 
 #[allow(dead_code)]
@@ -298,7 +297,6 @@ impl WgpuCore {
                     usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
-                count,
             })
         } else {
             None

@@ -24,7 +24,7 @@ struct Params {
 @group(0) @binding(6) var<storage, read> rope_table: array<u32>;
 @group(0) @binding(7) var<storage, read_write> scores: array<f32>;
 var<workgroup> shared_max: array<f32, 64>;
-var<workgroup> shared_sum: array<f32, 64>;
+var<workgroup> shared_sum: array<f32, 256>;
 
 fn f32_at(index: u32) -> f32 {
     return bitcast<f32>(input0[index]);
@@ -44,42 +44,42 @@ fn kv_f32(element: u32) -> f32 {
     return half_to_f32(bits);
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn rms_norm(@builtin(local_invocation_index) lane: u32) {
     let dim = params.a;
     var local_sum = 0.0;
-    for (var i = lane; i < dim; i += 64u) {
+    for (var i = lane; i < dim; i += 256u) {
         let value = f32_at(i);
         local_sum += value * value;
     }
     shared_sum[lane] = local_sum;
     workgroupBarrier();
-    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+    for (var stride = 128u; stride > 0u; stride >>= 1u) {
         if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
         workgroupBarrier();
     }
     let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
-    for (var i = lane; i < dim; i += 64u) {
+    for (var i = lane; i < dim; i += 256u) {
         output0[i] = bitcast<u32>(f32_at(i) * inv * f32_weight(i));
     }
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn residual_norm(@builtin(local_invocation_index) lane: u32) {
     let dim = params.a;
     var local_sum = 0.0;
-    for (var i = lane; i < dim; i += 64u) {
+    for (var i = lane; i < dim; i += 256u) {
         let value = f32_at(i) + bitcast<f32>(input1[i]);
         local_sum += value * value;
     }
     shared_sum[lane] = local_sum;
     workgroupBarrier();
-    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+    for (var stride = 128u; stride > 0u; stride >>= 1u) {
         if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
         workgroupBarrier();
     }
     let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
-    for (var i = lane; i < dim; i += 64u) {
+    for (var i = lane; i < dim; i += 256u) {
         let value = f32_at(i) + bitcast<f32>(input1[i]);
         output0[i] = bitcast<u32>(value);
         output1[i] = bitcast<u32>(value * inv * f32_weight(i));
@@ -100,7 +100,7 @@ fn rope_value(base: u32, lane: u32, half: u32) -> f32 {
     return f32_at(base + pair + half) * cosine + f32_at(base + pair) * sine;
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(128, 1, 1)
 fn rope_norm(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let dim = params.a & 0xffffu;
     let heads = params.a >> 16u;
@@ -109,18 +109,18 @@ fn rope_norm(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_
     let base = head * dim;
     let half = dim / 2u;
     var local_sum = 0.0;
-    for (var j = lane; j < dim; j += 64u) {
+    for (var j = lane; j < dim; j += 128u) {
         let value = rope_value(base, j, half);
         local_sum += value * value;
     }
     shared_sum[lane] = local_sum;
     workgroupBarrier();
-    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+    for (var stride = 64u; stride > 0u; stride >>= 1u) {
         if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
         workgroupBarrier();
     }
     let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.e));
-    for (var j = lane; j < dim; j += 64u) {
+    for (var j = lane; j < dim; j += 128u) {
         output0[base + j] = bitcast<u32>(rope_value(base, j, half) * inv * f32_weight(j));
     }
 }
