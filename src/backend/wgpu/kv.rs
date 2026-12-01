@@ -8,6 +8,7 @@ pub(super) struct KvCache {
     _buffer: Buffer,
     write: GpuOp,
     attention: GpuOp,
+    attention_prefill: GpuOp,
     capacity: usize,
     config: ModelConfig,
     query_size: usize,
@@ -66,10 +67,30 @@ impl KvCache {
             output,
             &core.scratch_rw,
         );
+        // prefill 的 g（tokens）在 record 时才确定，这里先置 0 占位。
+        let attention_prefill = core.op(
+            "attention_prefill",
+            OpParams::full(
+                config.head_dim as u32,
+                config.head_count as u32,
+                config.kv_head_count as u32,
+                capacity as u32,
+                0,
+                query_size as u32,
+                0,
+                0,
+            ),
+            query,
+            &buffer,
+            &core.scratch,
+            output,
+            &core.scratch_rw,
+        );
         Ok(Self {
             _buffer: buffer,
             write,
             attention,
+            attention_prefill,
             capacity,
             config: config.clone(),
             query_size,
@@ -104,20 +125,42 @@ impl KvCache {
             ((self.config.kv_head_count * self.config.head_dim / 2) as u32).div_ceil(64),
             tokens,
         );
-        self.attention.set_params(
-            core,
-            OpParams::full(
-                self.config.head_dim as u32,
+        if tokens > 1 {
+            // prefill：BQ=16 个 query token 一个 workgroup，复用 coalesced 装载的 K/V tile。
+            self.attention_prefill.set_params(
+                core,
+                OpParams::full(
+                    self.config.head_dim as u32,
+                    self.config.head_count as u32,
+                    self.config.kv_head_count as u32,
+                    self.capacity as u32,
+                    position as u32,
+                    self.query_size as u32,
+                    tokens,
+                    0,
+                ),
+            );
+            self.attention_prefill.record_xy(
+                pass,
                 self.config.head_count as u32,
-                self.config.kv_head_count as u32,
-                self.capacity as u32,
-                position as u32,
-                self.query_size as u32,
-                (self.config.head_count * self.capacity) as u32,
-                0,
-            ),
-        );
-        self.attention
-            .record_xy(pass, self.config.head_count as u32, tokens);
+                tokens.div_ceil(16),
+            );
+        } else {
+            self.attention.set_params(
+                core,
+                OpParams::full(
+                    self.config.head_dim as u32,
+                    self.config.head_count as u32,
+                    self.config.kv_head_count as u32,
+                    self.capacity as u32,
+                    position as u32,
+                    self.query_size as u32,
+                    (self.config.head_count * self.capacity) as u32,
+                    0,
+                ),
+            );
+            self.attention
+                .record_xy(pass, self.config.head_count as u32, tokens);
+        }
     }
 }

@@ -116,7 +116,6 @@ pub(super) struct WgpuCore {
     pub(super) rope_table: Buffer,
     pub(super) scratch: Buffer,
     pub(super) scratch_rw: Buffer,
-    score: Buffer,
     pub(super) adapter_name: String,
 }
 
@@ -428,7 +427,7 @@ impl WgpuCore {
             activation_pipelines.insert(quant, pipeline);
         }
 
-        let ops_layout = storage_layout(&device, "hy-mt3-ops-layout", 8, &[4, 5, 7]);
+        let ops_layout = storage_layout(&device, "hy-mt3-ops-layout", 7, &[4, 5]);
         let ops_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("hy-mt3-ops-pipeline-layout"),
             bind_group_layouts: &[Some(&ops_layout)],
@@ -445,6 +444,7 @@ impl WgpuCore {
             "rope_norm",
             "kv_write",
             "attention",
+            "attention_prefill",
             "silu_mul",
         ] {
             let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
@@ -503,12 +503,6 @@ impl WgpuCore {
             4096 * 4,
             BufferUsages::COPY_DST,
         );
-        let score = storage_buffer(
-            &device,
-            "hy-mt3-attention-scores",
-            chunk * head_count * capacity * 4,
-            BufferUsages::COPY_DST,
-        );
 
         let profiler = if profile {
             let count = 640u32;
@@ -563,7 +557,6 @@ impl WgpuCore {
             rope_table,
             scratch,
             scratch_rw,
-            score,
             adapter_name: info.name,
         })
     }
@@ -637,10 +630,6 @@ impl WgpuCore {
                 BindGroupEntry {
                     binding: 6,
                     resource: self.rope_table.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 7,
-                    resource: self.score.as_entire_binding(),
                 },
             ],
         });

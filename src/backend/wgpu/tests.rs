@@ -8,9 +8,7 @@ use super::backend::WgpuBackend;
 use super::device::{storage_buffer, OpParams, WgpuCore};
 use super::linear::WgpuLinear;
 use crate::backend::cpu;
-use crate::backend::quant::{
-    dot_activated, quantize_activation, Q8_0Block, QuantActivation,
-};
+use crate::backend::quant::{dot_activated, quantize_activation, Q8_0Block, QuantActivation};
 use crate::backend::{Backend, CpuBackend};
 use crate::model::HunyuanDense;
 
@@ -787,8 +785,12 @@ fn q8_gpu_activation(
 ) -> Vec<Vec<Q8_0Block>> {
     let blocks = cols / 32;
     let words = blocks * 12 * tokens;
-    let output_buffer =
-        storage_buffer(&core.device, "q8-act-gemm-ref", words * 4, BufferUsages::COPY_SRC);
+    let output_buffer = storage_buffer(
+        &core.device,
+        "q8-act-gemm-ref",
+        words * 4,
+        BufferUsages::COPY_SRC,
+    );
     let params = core.device.create_buffer(&BufferDescriptor {
         label: Some("q8-act-gemm-ref-params"),
         size: 8,
@@ -1604,6 +1606,107 @@ fn attention_multi_tile_matches_cpu() {
         .fold(0.0f32, f32::max);
     println!("attention multi-tile (last={last}) diff={diff:e}");
     assert!(diff < 1e-4, "diff={diff}");
+}
+
+/// 覆盖 prefill 分块 FlashAttention：非零 position0、多 tile 因果 rescale、GQA、
+/// 以及 tokens=70（非 16 倍数）的尾组边界；逐 token 对照 CPU 参考。
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn attention_prefill_matches_cpu() {
+    let dim = 128usize;
+    let heads = 4usize;
+    let kv_heads = 1usize;
+    let capacity = 140usize;
+    let position0 = 17usize;
+    let tokens = 70usize;
+    let query_stride = heads * dim;
+    let core = Arc::new(WgpuCore::new(None, capacity, dim, heads, 10000.0, 1).unwrap());
+    let query: Vec<f32> = (0..tokens * query_stride)
+        .map(|i| ((i * 5 % 13) as f32 - 6.0) / 4.0)
+        .collect();
+    let key: Vec<f32> = (0..kv_heads * capacity * dim)
+        .map(|i| ((i * 11 % 17) as f32 - 8.0) / 6.0)
+        .collect();
+    let value: Vec<f32> = (0..kv_heads * capacity * dim)
+        .map(|i| ((i * 7 % 19) as f32 - 9.0) / 5.0)
+        .collect();
+    let mut packed: Vec<u32> = Vec::new();
+    for region in [&key, &value] {
+        for pair in region.chunks_exact(2) {
+            packed.push(
+                half::f16::from_f32(pair[0]).to_bits() as u32
+                    | ((half::f16::from_f32(pair[1]).to_bits() as u32) << 16),
+            );
+        }
+    }
+    let rounded = |values: &[f32]| -> Vec<f32> {
+        values
+            .iter()
+            .map(|value| half::f16::from_f32(*value).to_f32())
+            .collect()
+    };
+    let query_buffer = f32_buffer(&core, &query);
+    let kv_buffer = storage_buffer(
+        &core.device,
+        "test-kv-f16-prefill",
+        packed.len() * 4,
+        BufferUsages::COPY_DST,
+    );
+    core.queue
+        .write_buffer(&kv_buffer, 0, bytemuck::cast_slice(&packed));
+    let output_buffer = storage_buffer(
+        &core.device,
+        "attention-prefill-output",
+        query.len() * 4,
+        BufferUsages::COPY_SRC,
+    );
+    let op = core.op(
+        "attention_prefill",
+        OpParams::full(
+            dim as u32,
+            heads as u32,
+            kv_heads as u32,
+            capacity as u32,
+            position0 as u32,
+            query_stride as u32,
+            tokens as u32,
+            0,
+        ),
+        &query_buffer,
+        &kv_buffer,
+        &core.scratch,
+        &output_buffer,
+        &core.scratch_rw,
+    );
+    let mut encoder = core.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        op.record_xy(&mut pass, heads as u32, (tokens as u32).div_ceil(16));
+    }
+    core.queue.submit([encoder.finish()]);
+    let actual = read_f32(&core, &output_buffer);
+    let key_r = rounded(&key);
+    let value_r = rounded(&value);
+    let mut worst = 0.0f32;
+    for tok in 0..tokens {
+        let mut expected = vec![0.0; query_stride];
+        cpu::attention(
+            &query[tok * query_stride..],
+            &key_r,
+            &value_r,
+            heads,
+            kv_heads,
+            dim,
+            capacity * dim,
+            position0 + tok,
+            &mut expected,
+        );
+        for (index, value) in expected.iter().enumerate() {
+            worst = worst.max((value - actual[tok * query_stride + index]).abs());
+        }
+    }
+    println!("attention prefill (position0={position0}, tokens={tokens}) max_diff={worst:e}");
+    assert!(worst < 1e-4, "diff={worst}");
 }
 
 /// K-quant 的多 token GEMM 对拍（Q4_K / Q6_K，含 Split-K 路径）。
