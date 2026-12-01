@@ -95,10 +95,14 @@ pub(super) struct WgpuCore {
     /// 只有 Q8_0 GEMM 需要 dp4a；设备不支持时为 None，所有 token 数都走标量 kernel。
     pub(super) q4k_dp4a: bool,
     pub(super) q6k_dp4a: bool,
+    pub(super) iq2s_dp4a: bool,
+    pub(super) iq3s_dp4a: bool,
     pub(super) gemm_pipeline: Option<ComputePipeline>,
     pub(super) gemm_wide_pipeline: Option<ComputePipeline>,
     pub(super) gemm_q4k_pipeline: Option<ComputePipeline>,
     pub(super) gemm_q6k_pipeline: Option<ComputePipeline>,
+    pub(super) gemm_iq2s_pipeline: Option<ComputePipeline>,
+    pub(super) gemm_iq3s_pipeline: Option<ComputePipeline>,
     pub(super) reduce_layout: BindGroupLayout,
     pub(super) reduce_pipeline: ComputePipeline,
     pub(super) split_k_scratch: Buffer,
@@ -189,6 +193,8 @@ impl WgpuCore {
         let mut dot_product = std::env::var_os("HY_NO_DP4A").is_none();
         let mut q4k_dp4a = false;
         let mut q6k_dp4a = false;
+        let mut iq2s_dp4a = false;
+        let mut iq3s_dp4a = false;
         for quant in [
             QuantType::F32,
             QuantType::F16,
@@ -199,8 +205,14 @@ impl WgpuCore {
             QuantType::IQ3_S,
         ] {
             let entry = wgpu_shader::entry_point(quant);
-            let is_dp4a_quant =
-                matches!(quant, QuantType::Q8_0 | QuantType::Q4_K | QuantType::Q6_K);
+            let is_dp4a_quant = matches!(
+                quant,
+                QuantType::Q8_0
+                    | QuantType::Q4_K
+                    | QuantType::Q6_K
+                    | QuantType::IQ2_S
+                    | QuantType::IQ3_S
+            );
             let mut built = if dot_product || !is_dp4a_quant {
                 try_pipeline(
                     &device,
@@ -216,6 +228,10 @@ impl WgpuCore {
                 q4k_dp4a = true;
             } else if quant == QuantType::Q6_K && built.is_some() {
                 q6k_dp4a = true;
+            } else if quant == QuantType::IQ2_S && built.is_some() {
+                iq2s_dp4a = true;
+            } else if quant == QuantType::IQ3_S && built.is_some() {
+                iq3s_dp4a = true;
             }
             if built.is_none() && quant == QuantType::Q8_0 {
                 dot_product = false;
@@ -242,6 +258,24 @@ impl WgpuCore {
                     &linear_pipeline_layout,
                     "hy-mt3-q6k-fallback",
                     &wgpu_shader::generic_shader_source(QuantType::Q6_K),
+                    "linear",
+                );
+            } else if built.is_none() && quant == QuantType::IQ2_S {
+                iq2s_dp4a = false;
+                built = try_pipeline(
+                    &device,
+                    &linear_pipeline_layout,
+                    "hy-mt3-iq2s-fallback",
+                    &wgpu_shader::generic_shader_source(QuantType::IQ2_S),
+                    "linear",
+                );
+            } else if built.is_none() && quant == QuantType::IQ3_S {
+                iq3s_dp4a = false;
+                built = try_pipeline(
+                    &device,
+                    &linear_pipeline_layout,
+                    "hy-mt3-iq3s-fallback",
+                    &wgpu_shader::generic_shader_source(QuantType::IQ3_S),
                     "linear",
                 );
             }
@@ -293,6 +327,30 @@ impl WgpuCore {
                 "hy-mt3-gemm-q6k-pipeline",
                 &wgpu_shader::gemm_q6k_shader_source(),
                 "linear_q6k_gemm",
+            )
+        } else {
+            None
+        };
+
+        let gemm_iq2s_pipeline = if iq2s_dp4a {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-gemm-iq2s-pipeline",
+                &wgpu_shader::gemm_iq2s_shader_source(),
+                "linear_iq2s_gemm",
+            )
+        } else {
+            None
+        };
+
+        let gemm_iq3s_pipeline = if iq3s_dp4a {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-gemm-iq3s-pipeline",
+                &wgpu_shader::gemm_iq3s_shader_source(),
+                "linear_iq3s_gemm",
             )
         } else {
             None
@@ -351,6 +409,8 @@ impl WgpuCore {
                         match quant {
                             QuantType::Q4_K => q4k_dp4a,
                             QuantType::Q6_K => q6k_dp4a,
+                            QuantType::IQ2_S => iq2s_dp4a,
+                            QuantType::IQ3_S => iq3s_dp4a,
                             _ => false,
                         },
                     )
@@ -483,10 +543,14 @@ impl WgpuCore {
             linear_pipelines,
             q4k_dp4a,
             q6k_dp4a,
+            iq2s_dp4a,
+            iq3s_dp4a,
             gemm_pipeline,
             gemm_wide_pipeline,
             gemm_q4k_pipeline,
             gemm_q6k_pipeline,
+            gemm_iq2s_pipeline,
+            gemm_iq3s_pipeline,
             reduce_layout,
             reduce_pipeline,
             split_k_scratch,

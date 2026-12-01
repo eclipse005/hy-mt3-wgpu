@@ -4,10 +4,11 @@ use crate::gguf::QuantType;
 //   [0] f32 scale，[1..4) 填充，[4..12) 8 个打包 int8
 pub(crate) const Q8_0_ACT_WORDS_PER_BLOCK: u32 = 12;
 
-// Q4_K / Q6_K (Q8_K) 的激活量化布局：每 256 个元素 = 76 个 u32（19 个 vec4）
+// Q4_K / Q6_K / IQ2_S / IQ3_S (Q8_K) 的激活量化布局：每 256 个元素 = 76 个 u32（19 个 vec4）
 //   vec4[0]:     [d_x, 0, 0, 0]
 //   vec4[1..3):  8 个 u32 的子块和，语义随消费者量化类型而定：
-//                Q4_K -> 8 个 32-元素和的 i32；Q6_K -> 16 个 16-元素和的 i16 对
+//                Q4_K -> 8 个 32-元素和的 i32；Q6_K -> 16 个 16-元素和的 i16 对；
+//                IQ2_S / IQ3_S -> 复用 Q6_K 布局，但 kernel 不读 bsum
 //   vec4[3..19): 16 个 vec4 = 256 个打包 int8
 pub(crate) const Q4_K_ACT_WORDS_PER_BLOCK: u32 = 76;
 
@@ -19,7 +20,7 @@ pub fn activation_words_for(quant: QuantType, cols: usize, dp4a: bool) -> usize 
     match quant {
         QuantType::F32 | QuantType::F16 => cols,
         QuantType::Q8_0 => (cols / 32) * Q8_0_ACT_WORDS_PER_BLOCK as usize,
-        QuantType::Q4_K | QuantType::Q6_K if dp4a => {
+        QuantType::Q4_K | QuantType::Q6_K | QuantType::IQ2_S | QuantType::IQ3_S if dp4a => {
             (cols / 256) * Q4_K_ACT_WORDS_PER_BLOCK as usize
         }
         _ => (cols / quant.block_len()) * (quant.block_len() + 1),
@@ -34,11 +35,15 @@ pub fn shader_source_for(quant: QuantType, dp4a: bool) -> String {
     if quant == QuantType::Q8_0 {
         return q8_0_activation_shader();
     }
-    if matches!(quant, QuantType::Q4_K | QuantType::Q6_K) && dp4a {
-        return if quant == QuantType::Q6_K {
-            q8_k_packed16_activation_shader()
-        } else {
+    if matches!(
+        quant,
+        QuantType::Q4_K | QuantType::Q6_K | QuantType::IQ2_S | QuantType::IQ3_S
+    ) && dp4a
+    {
+        return if quant == QuantType::Q4_K {
             q8_k_packed_activation_shader()
+        } else {
+            q8_k_packed16_activation_shader()
         };
     }
     let quant_id = match quant {

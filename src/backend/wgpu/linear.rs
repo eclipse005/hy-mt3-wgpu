@@ -31,6 +31,8 @@ fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> us
     let rows_per_group = if quant == QuantType::Q8_0
         || (quant == QuantType::Q4_K && core.q4k_dp4a)
         || (quant == QuantType::Q6_K && core.q6k_dp4a)
+        || (quant == QuantType::IQ2_S && core.iq2s_dp4a)
+        || (quant == QuantType::IQ3_S && core.iq3s_dp4a)
     {
         DECODE_ROWS_PER_WG as usize
     } else {
@@ -228,6 +230,60 @@ pub(super) fn repack_q6_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Ve
     )
 }
 
+/// IQ3_S 加载期拆两段（均 16 字节对齐，110 B -> 112 B，+1.8%）：
+/// - qs:    每 256 权重 96 B = 6 个 vec4<u32>（[0..64) qs + [64..96) signs）
+/// - scale: 每 256 权重 16 B = 4 个 u32（d_f16、scales[4]、qh[0..4]、qh[4..8]）
+pub(super) fn repack_iq3_s(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
+    let sbs = cols / 256;
+    let src_row_bytes = sbs * 110;
+    let mut qs = vec![0u8; rows * sbs * 96];
+    let mut scales = vec![0u32; rows * sbs * 4];
+    for row in 0..rows {
+        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
+        let qs_row = &mut qs[row * sbs * 96..(row + 1) * sbs * 96];
+        let sc_row = &mut scales[row * sbs * 4..(row + 1) * sbs * 4];
+        for sb in 0..sbs {
+            let block = &src_row[sb * 110..(sb + 1) * 110];
+            qs_row[sb * 96..sb * 96 + 64].copy_from_slice(&block[2..66]);
+            qs_row[sb * 96 + 64..sb * 96 + 96].copy_from_slice(&block[74..106]);
+
+            let sc_sb = &mut sc_row[sb * 4..(sb + 1) * 4];
+            sc_sb[0] = u32::from(u16::from_le_bytes([block[0], block[1]]));
+            sc_sb[1] = u32::from_le_bytes(block[106..110].try_into().unwrap());
+            sc_sb[2] = u32::from_le_bytes(block[66..70].try_into().unwrap());
+            sc_sb[3] = u32::from_le_bytes(block[70..74].try_into().unwrap());
+        }
+    }
+    (qs, bytemuck::cast_slice(&scales).to_vec())
+}
+
+/// IQ2_S 加载期拆两段（82 B -> 84 B，+2.4%）：
+/// - qs:    每 256 权重 64 B = 4 个 vec4<u32>（[0..32) qs + [32..64) signs）
+/// - scale: 每 256 权重 20 B = 5 个 u32（d_f16、qh[0..4]、qh[4..8]、scales[0..4]、scales[4..8]）
+pub(super) fn repack_iq2_s(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
+    let sbs = cols / 256;
+    let src_row_bytes = sbs * 82;
+    let mut qs = vec![0u8; rows * sbs * 64];
+    let mut scales = vec![0u32; rows * sbs * 5];
+    for row in 0..rows {
+        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
+        let qs_row = &mut qs[row * sbs * 64..(row + 1) * sbs * 64];
+        let sc_row = &mut scales[row * sbs * 5..(row + 1) * sbs * 5];
+        for sb in 0..sbs {
+            let block = &src_row[sb * 82..(sb + 1) * 82];
+            qs_row[sb * 64..(sb + 1) * 64].copy_from_slice(&block[2..66]);
+
+            let sc_sb = &mut sc_row[sb * 5..(sb + 1) * 5];
+            sc_sb[0] = u32::from(u16::from_le_bytes([block[0], block[1]]));
+            sc_sb[1] = u32::from_le_bytes(block[66..70].try_into().unwrap());
+            sc_sb[2] = u32::from_le_bytes(block[70..74].try_into().unwrap());
+            sc_sb[3] = u32::from_le_bytes(block[74..78].try_into().unwrap());
+            sc_sb[4] = u32::from_le_bytes(block[78..82].try_into().unwrap());
+        }
+    }
+    (qs, bytemuck::cast_slice(&scales).to_vec())
+}
+
 fn round_up(value: usize, align: usize) -> usize {
     value.div_ceil(align) * align
 }
@@ -260,6 +316,8 @@ impl LinearGroup {
 
         let q4k_fast = quant == QuantType::Q4_K && core.q4k_dp4a;
         let q6k_fast = quant == QuantType::Q6_K && core.q6k_dp4a;
+        let iq2s_fast = quant == QuantType::IQ2_S && core.iq2s_dp4a;
+        let iq3s_fast = quant == QuantType::IQ3_S && core.iq3s_dp4a;
         let (gpu_row_bytes, scales_stride) = if quant == QuantType::Q8_0 {
             let num_pairs = (cols / 32).div_ceil(2);
             (num_pairs * 16 * 4, round_up(num_pairs, 4))
@@ -269,6 +327,12 @@ impl LinearGroup {
         } else if q6k_fast {
             let sbs = cols / 256;
             (sbs * 256, sbs * 5)
+        } else if iq3s_fast {
+            let sbs = cols / 256;
+            (sbs * 96, sbs * 4)
+        } else if iq2s_fast {
+            let sbs = cols / 256;
+            (sbs * 64, sbs * 5)
         } else {
             (row_bytes, 0)
         };
@@ -280,15 +344,18 @@ impl LinearGroup {
             .saturating_mul(MAX_SPLIT_K as usize)
             .saturating_mul(4);
         let enable_split_k = allow_split_k
-            && (quant == QuantType::Q8_0 || q4k_fast || q6k_fast)
+            && (quant == QuantType::Q8_0 || q4k_fast || q6k_fast || iq2s_fast || iq3s_fast)
             && single_chunk
             && base_row_offset == 0
             && rows == out_stride
             && rows.is_multiple_of(4)
             && split_k_bytes <= core.split_k_scratch.size() as usize;
 
-        let activation_len =
-            wgpu_activation::activation_words_for(quant, cols, q4k_fast || q6k_fast);
+        let activation_len = wgpu_activation::activation_words_for(
+            quant,
+            cols,
+            q4k_fast || q6k_fast || iq2s_fast || iq3s_fast,
+        );
         let activation = storage_buffer(
             &core.device,
             "hy-mt3-activation",
@@ -346,6 +413,10 @@ impl LinearGroup {
                 repack_q4_k(raw, chunk_rows, cols)
             } else if q6k_fast {
                 repack_q6_k(raw, chunk_rows, cols)
+            } else if iq3s_fast {
+                repack_iq3_s(raw, chunk_rows, cols)
+            } else if iq2s_fast {
+                repack_iq2_s(raw, chunk_rows, cols)
             } else {
                 (raw.to_vec(), Vec::new())
             };
@@ -530,6 +601,14 @@ impl LinearGroup {
             && self.quant == QuantType::Q6_K
             && self.core.gemm_q6k_pipeline.is_some()
             && !no_gemm;
+        let iq2s_gemm = tokens > 1
+            && self.quant == QuantType::IQ2_S
+            && self.core.gemm_iq2s_pipeline.is_some()
+            && !no_gemm;
+        let iq3s_gemm = tokens > 1
+            && self.quant == QuantType::IQ3_S
+            && self.core.gemm_iq3s_pipeline.is_some()
+            && !no_gemm;
         let allow_split_k =
             tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
 
@@ -590,7 +669,7 @@ impl LinearGroup {
                     rows,
                     split_k,
                 );
-            } else if q4k_gemm || q6k_gemm {
+            } else if q4k_gemm || q6k_gemm || iq2s_gemm || iq3s_gemm {
                 let sbs = chunk.params_data.cols / 256;
                 let max_sk = (sbs / 4).clamp(1, MAX_SPLIT_K);
                 let can_split = allow_split_k
@@ -608,11 +687,21 @@ impl LinearGroup {
                         .gemm_q4k_pipeline
                         .as_ref()
                         .expect("q4k gemm pipeline")
-                } else {
+                } else if q6k_gemm {
                     self.core
                         .gemm_q6k_pipeline
                         .as_ref()
                         .expect("q6k gemm pipeline")
+                } else if iq2s_gemm {
+                    self.core
+                        .gemm_iq2s_pipeline
+                        .as_ref()
+                        .expect("iq2s gemm pipeline")
+                } else {
+                    self.core
+                        .gemm_iq3s_pipeline
+                        .as_ref()
+                        .expect("iq3s gemm pipeline")
                 };
                 self.dispatch_gemm(
                     pass,
@@ -641,6 +730,8 @@ impl LinearGroup {
                 let groups = if chunk.quant == QuantType::Q8_0
                     || (chunk.quant == QuantType::Q4_K && self.core.q4k_dp4a)
                     || (chunk.quant == QuantType::Q6_K && self.core.q6k_dp4a)
+                    || (chunk.quant == QuantType::IQ2_S && self.core.iq2s_dp4a)
+                    || (chunk.quant == QuantType::IQ3_S && self.core.iq3s_dp4a)
                 {
                     rows.div_ceil(DECODE_ROWS_PER_WG)
                 } else {

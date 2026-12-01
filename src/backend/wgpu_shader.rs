@@ -7,6 +7,8 @@ pub fn entry_point(quant: QuantType) -> &'static str {
         QuantType::Q8_0 => "linear_q8_dp4a",
         QuantType::Q4_K => "linear_q4k_dp4a",
         QuantType::Q6_K => "linear_q6k_dp4a",
+        QuantType::IQ2_S => "linear_iq2s_dp4a",
+        QuantType::IQ3_S => "linear_iq3s_dp4a",
         _ => "linear",
     }
 }
@@ -52,6 +54,40 @@ const Q8_COMMON: &str = r#"    struct Params {
 
     fn bsum32(w: u32) -> i32 {
         return unpack_i16_lo(w) + unpack_i16_hi(w);
+    }
+
+    // 把 4 个打包的非负 u8 网格值（<=127）按 s4 的 4 个符号位取二补码（无进位，g==0 安全）。
+    fn apply_signs4(g: u32, s4: u32) -> u32 {
+        let nz = ((g + 0x7f7f7f7fu) >> 7u) & 0x01010101u;
+        let inc = ((s4 * 0x00204081u) & 0x01010101u) & nz;
+        let m = inc * 255u;
+        return (g ^ m) + inc;
+    }
+
+    // IQ3_S：2 个低 8 位索引 + 4 个高位 bit + 16 个符号位 -> 16 个有符号 i8（1 个 vec4）。
+    fn iq3s_unpack_vec4(q: u32, qh_nibble: u32, s16: u32) -> vec4<u32> {
+        let i0 = (q & 0xffu) | ((qh_nibble & 1u) << 8u);
+        let i1 = ((q >> 8u) & 0xffu) | (((qh_nibble >> 1u) & 1u) << 8u);
+        let i2 = ((q >> 16u) & 0xffu) | (((qh_nibble >> 2u) & 1u) << 8u);
+        let i3 = ((q >> 24u) & 0xffu) | (((qh_nibble >> 3u) & 1u) << 8u);
+        return vec4<u32>(
+            apply_signs4(tables[2048u + i0], s16 & 0xfu),
+            apply_signs4(tables[2048u + i1], (s16 >> 4u) & 0xfu),
+            apply_signs4(tables[2048u + i2], (s16 >> 8u) & 0xfu),
+            apply_signs4(tables[2048u + i3], (s16 >> 12u) & 0xfu),
+        );
+    }
+
+    // IQ2_S：2 个低 8 位索引 + 4 位高位 + 16 个符号位 -> 16 个有符号 i8（1 个 vec4）。
+    fn iq2s_unpack_vec4(q16: u32, qh4: u32, s16: u32) -> vec4<u32> {
+        let i0 = (q16 & 0xffu) | ((qh4 & 3u) << 8u);
+        let i1 = ((q16 >> 8u) & 0xffu) | (((qh4 >> 2u) & 3u) << 8u);
+        return vec4<u32>(
+            apply_signs4(tables[i0 * 2u], s16 & 0xfu),
+            apply_signs4(tables[i0 * 2u + 1u], (s16 >> 4u) & 0xfu),
+            apply_signs4(tables[i1 * 2u], (s16 >> 8u) & 0xfu),
+            apply_signs4(tables[i1 * 2u + 1u], (s16 >> 12u) & 0xfu),
+        );
     }"#;
 
 const Q8_DECODE: &str = r#"
@@ -1008,6 +1044,481 @@ pub fn gemm_q6k_shader_source() -> String {
     s
 }
 
+// IQ3_S decode: 8 行/WG、1 warp/行、8 lane 摊 1 个 super-block（每 lane 负责 1 个 32-权重子块）。
+// weight 每 sb 6 vec4（qs[0..4) + signs[4..6)）；weight_scale 每 sb 4 u32（d、scales、qh[0..4]、qh[4..8]）。
+const IQ3S_DECODE: &str = r#"
+    const ROWS_PER_WG: u32 = 8u;
+    const LANES_PER_ROW: u32 = 32u;
+    const IQ_ACT_VEC4: u32 = 19u;
+    const TILE_SB: u32 = 8u;
+    var<workgroup> x_smem: array<vec4<u32>, 152>;
+
+    @compute @workgroup_size(256, 1, 1)
+    fn linear_iq3s_dp4a(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_in_wg = lid / LANES_PER_ROW;
+        let lane = lid % LANES_PER_ROW;
+        let row = group.x * ROWS_PER_WG + row_in_wg;
+        let valid = row < params.rows;
+        let total_sbs = params.cols / 256u;
+        let sb_slot = lane >> 3u;
+        let g = lane & 7u;
+        let odd_g = (g & 1u) != 0u;
+        let hi2_g = (g & 2u) != 0u;
+
+        let qs_row = row * (total_sbs * 6u);
+        let sc_row = row * params.scales_stride;
+        let act_base = group.y * (params.act_stride / 4u);
+
+        var acc = 0.0;
+        for (var tile_start = 0u; tile_start < total_sbs; tile_start += TILE_SB) {
+            let tile_sbs = min(TILE_SB, total_sbs - tile_start);
+            let tile_vec4 = tile_sbs * IQ_ACT_VEC4;
+            let src = act_base + tile_start * IQ_ACT_VEC4;
+            for (var i = lid; i < tile_vec4; i += 256u) {
+                x_smem[i] = input[src + i];
+            }
+            workgroupBarrier();
+            if (valid) {
+                for (var local_sb = sb_slot; local_sb < tile_sbs; local_sb += 4u) {
+                    let sb = tile_start + local_sb;
+                    let sc_base = sc_row + sb * 4u;
+                    let d_w = unpack2x16float(weight_scale[sc_base]).x;
+                    let scales_w = weight_scale[sc_base + 1u];
+                    let ls = i32(1u + 2u * ((scales_w >> (g * 4u)) & 0xfu));
+                    let qh_w = weight_scale[sc_base + 2u + (g >> 2u)];
+                    let qh_b = (qh_w >> ((g & 3u) * 8u)) & 0xffu;
+
+                    let w_sb = qs_row + sb * 6u;
+                    let qv = weight[w_sb + (g >> 1u)];
+                    let q0 = select(qv.x, qv.z, odd_g);
+                    let q1 = select(qv.y, qv.w, odd_g);
+                    let sv = weight[w_sb + 4u + (g >> 2u)];
+                    let sw = select(select(sv.x, sv.y, odd_g), select(sv.z, sv.w, odd_g), hi2_g);
+
+                    let w_lo = iq3s_unpack_vec4(q0, qh_b & 0xfu, sw & 0xffffu);
+                    let w_hi = iq3s_unpack_vec4(q1, (qh_b >> 4u) & 0xfu, sw >> 16u);
+
+                    let ab = local_sb * IQ_ACT_VEC4;
+                    let d_x = bitcast<f32>(x_smem[ab].x);
+                    let x_lo = x_smem[ab + 3u + g * 2u];
+                    let x_hi = x_smem[ab + 3u + g * 2u + 1u];
+
+                    let s_i = (dot4(w_lo, x_lo) + dot4(w_hi, x_hi)) * ls;
+                    acc += f32(s_i) * (d_w * d_x);
+                }
+            }
+            workgroupBarrier();
+        }
+
+        partial[lid] = acc;
+        workgroupBarrier();
+        for (var stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { partial[lid] += partial[lid + stride]; }
+            workgroupBarrier();
+        }
+        if (valid && lane == 0u) {
+            output[group.y * params.out_stride + params.row_offset + row] = bitcast<u32>(partial[lid]);
+        }
+    }"#;
+
+fn iq3_s_dp4a_shader() -> String {
+    format!("{Q8_COMMON}\n{IQ3S_DECODE}")
+}
+
+/// IQ3_S prefill GEMM：4 行 × 4 token（BM=64, BT=32, WG=128），支持 Split-K。
+pub fn gemm_iq3s_shader_source() -> String {
+    let mut s = String::with_capacity(8192);
+    s.push_str(Q8_COMMON);
+    s.push_str(
+        r#"
+    const GEMM_BM: u32 = 64u;
+    const GEMM_BT: u32 = 32u;
+    const IQ_ACT_VEC4: u32 = 19u;
+
+    @compute @workgroup_size(16, 8, 1)
+    fn linear_iq3s_gemm(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_slot = lid / 8u;
+        let token_slot = lid % 8u;
+        let row0 = group.y * GEMM_BM + row_slot * 4u;
+        let token0 = group.x * GEMM_BT + token_slot * 4u;
+        if (row0 >= params.rows || token0 >= params.tokens) { return; }
+
+        let total_sbs = params.cols / 256u;
+        let split_k = max(params.split_k, 1u);
+        let split_id = group.z;
+        let sbs_per_split = (total_sbs + split_k - 1u) / split_k;
+        let sb_start = split_id * sbs_per_split;
+        let sb_end = min(sb_start + sbs_per_split, total_sbs);
+
+        let last_row = params.rows - 1u;
+        let last_token = params.tokens - 1u;
+        let act_vec4_stride = params.act_stride / 4u;
+        let at0 = min(token0 + 0u, last_token) * act_vec4_stride;
+        let at1 = min(token0 + 1u, last_token) * act_vec4_stride;
+        let at2 = min(token0 + 2u, last_token) * act_vec4_stride;
+        let at3 = min(token0 + 3u, last_token) * act_vec4_stride;
+
+        let r0 = min(row0 + 0u, last_row);
+        let r1 = min(row0 + 1u, last_row);
+        let r2 = min(row0 + 2u, last_row);
+        let r3 = min(row0 + 3u, last_row);
+        let w_row_stride = total_sbs * 6u;
+        let ss = params.scales_stride;
+
+        var acc0 = vec4<f32>(0.0);
+        var acc1 = vec4<f32>(0.0);
+        var acc2 = vec4<f32>(0.0);
+        var acc3 = vec4<f32>(0.0);
+
+        for (var sb = sb_start; sb < sb_end; sb++) {
+            let ab = sb * IQ_ACT_VEC4;
+            let dx = vec4<f32>(
+                bitcast<f32>(input[at0 + ab].x),
+                bitcast<f32>(input[at1 + ab].x),
+                bitcast<f32>(input[at2 + ab].x),
+                bitcast<f32>(input[at3 + ab].x),
+            );
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "            let scb{r} = r{r} * ss + sb * 4u;
+            let d{r} = unpack2x16float(weight_scale[scb{r}]).x;
+            let scw{r} = weight_scale[scb{r} + 1u];
+            let wb{r} = r{r} * w_row_stride + sb * 6u;"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+            for (var half = 0u; half < 2u; half++) {
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "                let qhw{r} = weight_scale[scb{r} + 2u + half];
+                let sv{r} = weight[wb{r} + 4u + half];"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+                for (var p = 0u; p < 2u; p++) {
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "                    let qv{r} = weight[wb{r} + half * 2u + p];"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+                    for (var h = 0u; h < 2u; h++) {
+                        let sub = p * 2u + h;
+                        let g = half * 4u + sub;
+                        let odd_h = h != 0u;
+                        let hi2 = p != 0u;
+                        let qh_sh = sub * 8u;
+                        let sc_sh = g * 4u;
+
+                        let xlo_off = ab + 3u + g * 2u;
+                        let xhi_off = xlo_off + 1u;
+                        let xl0 = input[at0 + xlo_off]; let xh0 = input[at0 + xhi_off];
+                        let xl1 = input[at1 + xlo_off]; let xh1 = input[at1 + xhi_off];
+                        let xl2 = input[at2 + xlo_off]; let xh2 = input[at2 + xhi_off];
+                        let xl3 = input[at3 + xlo_off]; let xh3 = input[at3 + xhi_off];
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "                        let q0_{r} = select(qv{r}.x, qv{r}.z, odd_h);
+                        let q1_{r} = select(qv{r}.y, qv{r}.w, odd_h);
+                        let sw{r} = select(select(sv{r}.x, sv{r}.y, odd_h), select(sv{r}.z, sv{r}.w, odd_h), hi2);
+                        let qhb{r} = (qhw{r} >> qh_sh) & 0xffu;
+                        let ls{r} = i32(1u + 2u * ((scw{r} >> sc_sh) & 0xfu));
+                        let wl{r} = iq3s_unpack_vec4(q0_{r}, qhb{r} & 0xfu, sw{r} & 0xffffu);
+                        let wh{r} = iq3s_unpack_vec4(q1_{r}, (qhb{r} >> 4u) & 0xfu, sw{r} >> 16u);
+                        let iv{r} = vec4<i32>(
+                            dot4(wl{r}, xl0) + dot4(wh{r}, xh0),
+                            dot4(wl{r}, xl1) + dot4(wh{r}, xh1),
+                            dot4(wl{r}, xl2) + dot4(wh{r}, xh2),
+                            dot4(wl{r}, xl3) + dot4(wh{r}, xh3),
+                        ) * ls{r};
+                        acc{r} += vec4<f32>(iv{r}) * (d{r} * dx);"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"                    }
+                }
+            }
+        }
+
+        let out_base = split_id * params.split_plane + token0 * params.out_stride + params.row_offset + row0;
+        let tok_ok1 = token0 + 1u < params.tokens;
+        let tok_ok2 = token0 + 2u < params.tokens;
+        let tok_ok3 = token0 + 3u < params.tokens;
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "        if (row0 + {r}u < params.rows) {{
+            output[out_base + {r}u] = bitcast<u32>(acc{r}.x);
+            if (tok_ok1) {{ output[out_base + 1u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.y); }}
+            if (tok_ok2) {{ output[out_base + 2u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.z); }}
+            if (tok_ok3) {{ output[out_base + 3u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.w); }}
+        }}"
+        )
+        .unwrap();
+    }
+    s.push_str("    }\n");
+    s
+}
+
+// IQ2_S decode: 8 行/WG、1 warp/行、8 lane 摊 1 个 super-block（每 lane 负责 1 个 32-权重 block32）。
+// weight 每 sb 4 vec4（qs[0..2) + signs[2..4)）；weight_scale 每 sb 5 u32（d、qh[0..4]、qh[4..8]、scales[0..4]、scales[4..8]）。
+const IQ2S_DECODE: &str = r#"
+    const ROWS_PER_WG: u32 = 8u;
+    const LANES_PER_ROW: u32 = 32u;
+    const IQ_ACT_VEC4: u32 = 19u;
+    const TILE_SB: u32 = 8u;
+    var<workgroup> x_smem: array<vec4<u32>, 152>;
+
+    @compute @workgroup_size(256, 1, 1)
+    fn linear_iq2s_dp4a(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_in_wg = lid / LANES_PER_ROW;
+        let lane = lid % LANES_PER_ROW;
+        let row = group.x * ROWS_PER_WG + row_in_wg;
+        let valid = row < params.rows;
+        let total_sbs = params.cols / 256u;
+        let sb_slot = lane >> 3u;
+        let g = lane & 7u;
+        let odd_g = (g & 1u) != 0u;
+        let hi2_g = (g & 2u) != 0u;
+        let half = g >> 2u;
+        let byte_sh = (g & 3u) * 8u;
+
+        let qs_row = row * (total_sbs * 4u);
+        let sc_row = row * params.scales_stride;
+        let act_base = group.y * (params.act_stride / 4u);
+
+        var acc = 0.0;
+        for (var tile_start = 0u; tile_start < total_sbs; tile_start += TILE_SB) {
+            let tile_sbs = min(TILE_SB, total_sbs - tile_start);
+            let tile_vec4 = tile_sbs * IQ_ACT_VEC4;
+            let src = act_base + tile_start * IQ_ACT_VEC4;
+            for (var i = lid; i < tile_vec4; i += 256u) {
+                x_smem[i] = input[src + i];
+            }
+            workgroupBarrier();
+            if (valid) {
+                for (var local_sb = sb_slot; local_sb < tile_sbs; local_sb += 4u) {
+                    let sb = tile_start + local_sb;
+                    let sc_base = sc_row + sb * 5u;
+                    // IQ2_S 的 scale 是 d * (0.5 + nibble) * 0.25 = d * 0.125 * (1 + 2 * nibble)
+                    let d_w = unpack2x16float(weight_scale[sc_base]).x * 0.125;
+                    let qh_b = (weight_scale[sc_base + 1u + half] >> byte_sh) & 0xffu;
+                    let sc_b = (weight_scale[sc_base + 3u + half] >> byte_sh) & 0xffu;
+                    let ls1 = i32(1u + 2u * (sc_b & 0xfu));
+                    let ls2 = i32(1u + 2u * (sc_b >> 4u));
+
+                    let w_sb = qs_row + sb * 4u;
+                    let qv = weight[w_sb + half];
+                    let qw = select(select(qv.x, qv.y, odd_g), select(qv.z, qv.w, odd_g), hi2_g);
+                    let sv = weight[w_sb + 2u + half];
+                    let sw = select(select(sv.x, sv.y, odd_g), select(sv.z, sv.w, odd_g), hi2_g);
+
+                    let w_lo = iq2s_unpack_vec4(qw & 0xffffu, qh_b & 0xfu, sw & 0xffffu);
+                    let w_hi = iq2s_unpack_vec4(qw >> 16u, (qh_b >> 4u) & 0xfu, sw >> 16u);
+
+                    let ab = local_sb * IQ_ACT_VEC4;
+                    let d_x = bitcast<f32>(x_smem[ab].x);
+                    let x_lo = x_smem[ab + 3u + g * 2u];
+                    let x_hi = x_smem[ab + 3u + g * 2u + 1u];
+
+                    let s_i = dot4(w_lo, x_lo) * ls1 + dot4(w_hi, x_hi) * ls2;
+                    acc += f32(s_i) * (d_w * d_x);
+                }
+            }
+            workgroupBarrier();
+        }
+
+        partial[lid] = acc;
+        workgroupBarrier();
+        for (var stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { partial[lid] += partial[lid + stride]; }
+            workgroupBarrier();
+        }
+        if (valid && lane == 0u) {
+            output[group.y * params.out_stride + params.row_offset + row] = bitcast<u32>(partial[lid]);
+        }
+    }"#;
+
+fn iq2_s_dp4a_shader() -> String {
+    format!("{Q8_COMMON}\n{IQ2S_DECODE}")
+}
+
+/// IQ2_S prefill GEMM：4 行 × 4 token（BM=64, BT=32, WG=128），支持 Split-K。
+pub fn gemm_iq2s_shader_source() -> String {
+    let mut s = String::with_capacity(8192);
+    s.push_str(Q8_COMMON);
+    s.push_str(
+        r#"
+    const GEMM_BM: u32 = 64u;
+    const GEMM_BT: u32 = 32u;
+    const IQ_ACT_VEC4: u32 = 19u;
+
+    @compute @workgroup_size(16, 8, 1)
+    fn linear_iq2s_gemm(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_slot = lid / 8u;
+        let token_slot = lid % 8u;
+        let row0 = group.y * GEMM_BM + row_slot * 4u;
+        let token0 = group.x * GEMM_BT + token_slot * 4u;
+        if (row0 >= params.rows || token0 >= params.tokens) { return; }
+
+        let total_sbs = params.cols / 256u;
+        let split_k = max(params.split_k, 1u);
+        let split_id = group.z;
+        let sbs_per_split = (total_sbs + split_k - 1u) / split_k;
+        let sb_start = split_id * sbs_per_split;
+        let sb_end = min(sb_start + sbs_per_split, total_sbs);
+
+        let last_row = params.rows - 1u;
+        let last_token = params.tokens - 1u;
+        let act_vec4_stride = params.act_stride / 4u;
+        let at0 = min(token0 + 0u, last_token) * act_vec4_stride;
+        let at1 = min(token0 + 1u, last_token) * act_vec4_stride;
+        let at2 = min(token0 + 2u, last_token) * act_vec4_stride;
+        let at3 = min(token0 + 3u, last_token) * act_vec4_stride;
+
+        let r0 = min(row0 + 0u, last_row);
+        let r1 = min(row0 + 1u, last_row);
+        let r2 = min(row0 + 2u, last_row);
+        let r3 = min(row0 + 3u, last_row);
+        let w_row_stride = total_sbs * 4u;
+        let ss = params.scales_stride;
+
+        var acc0 = vec4<f32>(0.0);
+        var acc1 = vec4<f32>(0.0);
+        var acc2 = vec4<f32>(0.0);
+        var acc3 = vec4<f32>(0.0);
+
+        for (var sb = sb_start; sb < sb_end; sb++) {
+            let ab = sb * IQ_ACT_VEC4;
+            let dx = vec4<f32>(
+                bitcast<f32>(input[at0 + ab].x),
+                bitcast<f32>(input[at1 + ab].x),
+                bitcast<f32>(input[at2 + ab].x),
+                bitcast<f32>(input[at3 + ab].x),
+            );
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "            let scb{r} = r{r} * ss + sb * 5u;
+            let d{r} = unpack2x16float(weight_scale[scb{r}]).x * 0.125;
+            let wb{r} = r{r} * w_row_stride + sb * 4u;"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+            for (var half = 0u; half < 2u; half++) {
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "                let qhw{r} = weight_scale[scb{r} + 1u + half];
+                let scw{r} = weight_scale[scb{r} + 3u + half];
+                let qv{r} = weight[wb{r} + half];
+                let sv{r} = weight[wb{r} + 2u + half];"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+                for (var sub = 0u; sub < 4u; sub++) {
+                    let g = half * 4u + sub;
+                    let odd_s = (sub & 1u) != 0u;
+                    let hi2 = (sub & 2u) != 0u;
+                    let byte_sh = sub * 8u;
+
+                    let xlo_off = ab + 3u + g * 2u;
+                    let xhi_off = xlo_off + 1u;
+                    let xl0 = input[at0 + xlo_off]; let xh0 = input[at0 + xhi_off];
+                    let xl1 = input[at1 + xlo_off]; let xh1 = input[at1 + xhi_off];
+                    let xl2 = input[at2 + xlo_off]; let xh2 = input[at2 + xhi_off];
+                    let xl3 = input[at3 + xlo_off]; let xh3 = input[at3 + xhi_off];
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "                    let qw{r} = select(select(qv{r}.x, qv{r}.y, odd_s), select(qv{r}.z, qv{r}.w, odd_s), hi2);
+                    let sw{r} = select(select(sv{r}.x, sv{r}.y, odd_s), select(sv{r}.z, sv{r}.w, odd_s), hi2);
+                    let qhb{r} = (qhw{r} >> byte_sh) & 0xffu;
+                    let scb_b{r} = (scw{r} >> byte_sh) & 0xffu;
+                    let ls1_{r} = i32(1u + 2u * (scb_b{r} & 0xfu));
+                    let ls2_{r} = i32(1u + 2u * (scb_b{r} >> 4u));
+                    let wl{r} = iq2s_unpack_vec4(qw{r} & 0xffffu, qhb{r} & 0xfu, sw{r} & 0xffffu);
+                    let wh{r} = iq2s_unpack_vec4(qw{r} >> 16u, (qhb{r} >> 4u) & 0xfu, sw{r} >> 16u);
+                    let iv{r} = vec4<i32>(
+                        dot4(wl{r}, xl0) * ls1_{r} + dot4(wh{r}, xh0) * ls2_{r},
+                        dot4(wl{r}, xl1) * ls1_{r} + dot4(wh{r}, xh1) * ls2_{r},
+                        dot4(wl{r}, xl2) * ls1_{r} + dot4(wh{r}, xh2) * ls2_{r},
+                        dot4(wl{r}, xl3) * ls1_{r} + dot4(wh{r}, xh3) * ls2_{r},
+                    );
+                    acc{r} += vec4<f32>(iv{r}) * (d{r} * dx);"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"                }
+            }
+        }
+
+        let out_base = split_id * params.split_plane + token0 * params.out_stride + params.row_offset + row0;
+        let tok_ok1 = token0 + 1u < params.tokens;
+        let tok_ok2 = token0 + 2u < params.tokens;
+        let tok_ok3 = token0 + 3u < params.tokens;
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "        if (row0 + {r}u < params.rows) {{
+            output[out_base + {r}u] = bitcast<u32>(acc{r}.x);
+            if (tok_ok1) {{ output[out_base + 1u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.y); }}
+            if (tok_ok2) {{ output[out_base + 2u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.z); }}
+            if (tok_ok3) {{ output[out_base + 3u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.w); }}
+        }}"
+        )
+        .unwrap();
+    }
+    s.push_str("    }\n");
+    s
+}
+
 pub fn reduce_splitk_shader_source() -> String {
     r#"
 struct ReduceParams {
@@ -1069,6 +1580,8 @@ pub fn shader_source(quant: QuantType) -> String {
         QuantType::Q8_0 => q8_0_dp4a_shader(),
         QuantType::Q4_K => q4_k_dp4a_shader(),
         QuantType::Q6_K => q6_k_dp4a_shader(),
+        QuantType::IQ2_S => iq2_s_dp4a_shader(),
+        QuantType::IQ3_S => iq3_s_dp4a_shader(),
         _ => generic_shader_source(quant),
     }
 }

@@ -1252,6 +1252,14 @@ fn shader_sources_validate() {
             super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q6_K),
         ),
         (
+            "linear_iq2s",
+            super::super::wgpu_shader::shader_source(crate::gguf::QuantType::IQ2_S),
+        ),
+        (
+            "linear_iq3s",
+            super::super::wgpu_shader::shader_source(crate::gguf::QuantType::IQ3_S),
+        ),
+        (
             "gemm_q4k",
             super::super::wgpu_shader::gemm_q4k_shader_source(),
         ),
@@ -1260,8 +1268,24 @@ fn shader_sources_validate() {
             super::super::wgpu_shader::gemm_q6k_shader_source(),
         ),
         (
+            "gemm_iq2s",
+            super::super::wgpu_shader::gemm_iq2s_shader_source(),
+        ),
+        (
+            "gemm_iq3s",
+            super::super::wgpu_shader::gemm_iq3s_shader_source(),
+        ),
+        (
             "activation_q6k",
             super::super::wgpu_activation::shader_source(crate::gguf::QuantType::Q6_K),
+        ),
+        (
+            "activation_iq2s",
+            super::super::wgpu_activation::shader_source(crate::gguf::QuantType::IQ2_S),
+        ),
+        (
+            "activation_iq3s",
+            super::super::wgpu_activation::shader_source(crate::gguf::QuantType::IQ3_S),
         ),
         ("gemm", super::super::wgpu_shader::gemm_shader_source()),
         (
@@ -1325,6 +1349,46 @@ fn shader_tiles_match_rust() {
     let gemm = super::super::wgpu_shader::gemm_shader_source();
     assert_eq!(wgsl_const(&gemm, "GEMM_BM"), super::tiles::GEMM_ROWS);
     assert_eq!(wgsl_const(&gemm, "GEMM_BT"), super::tiles::GEMM_TOKENS);
+
+    for (name, k_quant) in [
+        (
+            "iq2s",
+            crate::gguf::QuantType::IQ2_S,
+        ),
+        (
+            "iq3s",
+            crate::gguf::QuantType::IQ3_S,
+        ),
+    ] {
+        let decode = super::super::wgpu_shader::shader_source(k_quant);
+        assert_eq!(
+            wgsl_const(&decode, "ROWS_PER_WG"),
+            super::tiles::DECODE_ROWS_PER_WG,
+            "{name} decode ROWS_PER_WG"
+        );
+        assert_eq!(
+            wgsl_const(&decode, "LANES_PER_ROW"),
+            super::tiles::DECODE_LANES_PER_ROW,
+            "{name} decode LANES_PER_ROW"
+        );
+    }
+    for (name, gemm) in [
+        ("q4k", super::super::wgpu_shader::gemm_q4k_shader_source()),
+        ("q6k", super::super::wgpu_shader::gemm_q6k_shader_source()),
+        ("iq2s", super::super::wgpu_shader::gemm_iq2s_shader_source()),
+        ("iq3s", super::super::wgpu_shader::gemm_iq3s_shader_source()),
+    ] {
+        assert_eq!(
+            wgsl_const(&gemm, "GEMM_BM"),
+            super::tiles::GEMM_ROWS,
+            "{name} GEMM_BM"
+        );
+        assert_eq!(
+            wgsl_const(&gemm, "GEMM_BT"),
+            super::tiles::GEMM_TOKENS,
+            "{name} GEMM_BT"
+        );
+    }
 
     let wide = super::super::wgpu_shader::gemm_wide_shader_source();
     assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
