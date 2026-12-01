@@ -650,26 +650,46 @@ fn q4_k_dp4a_shader() -> String {
     )
 }
 
-/// Q4_K prefill GEMM：4 行 × 4 token（BM=64, BT=32, WG=128），支持 Split-K。
+/// Q4_K prefill GEMM：BM=64 × BT=64（WG=256），共享内存协同装填分块，与
+/// Q6_K / IQ2_S / IQ3_S 同构。256 线程每 quarter 每线程恰好解包 1 个 vec4：
+/// quarter 的低 nibble 流 = 第一个 32-权重子块（sub_lo）、高 nibble 流 = 第二个
+/// （sub_hi）；scl/ml/sch/mh 每 super-block 只解包一次，m 项与 bsum32 走精确
+/// i32 累加，每 256 权重只做一次浮点乘加。
 pub fn gemm_q4k_shader_source() -> String {
-    let mut s = String::with_capacity(6144);
+    let mut s = String::with_capacity(16384);
     s.push_str(Q8_COMMON);
     s.push_str(
         r#"
     const GEMM_BM: u32 = 64u;
-    const GEMM_BT: u32 = 32u;
+    const GEMM_BT: u32 = 64u;
     const Q4K_ACT_VEC4: u32 = 19u;
 
-    @compute @workgroup_size(16, 8, 1)
+    // 每行存当前 quarter 的 16 个 u32，stride 17（+1 padding）避开 bank 冲突。
+    var<workgroup> w_smem: array<u32, 1088>;
+    var<workgroup> x_smem: array<u32, 1088>;
+    // 每行 / 每 token 2 slot：quarter 的低 nibble 流（sub_lo）与高 nibble 流（sub_hi）。
+    var<workgroup> w_sc_smem: array<i32, 128>;
+    var<workgroup> w_m_smem: array<i32, 128>;
+    var<workgroup> x_bs_smem: array<i32, 128>;
+
+    // 没有 early return：越界线程也要走到每个 barrier，最后由 store 守卫丢弃结果。
+    @compute @workgroup_size(256, 1, 1)
     fn linear_q4k_gemm(
         @builtin(workgroup_id) group: vec3<u32>,
         @builtin(local_invocation_index) lid: u32,
     ) {
-        let row_slot = lid / 8u;
-        let token_slot = lid % 8u;
-        let row0 = group.y * GEMM_BM + row_slot * 4u;
-        let token0 = group.x * GEMM_BT + token_slot * 4u;
-        if (row0 >= params.rows || token0 >= params.tokens) { return; }
+        let row_slot = lid / 16u;
+        let token_slot = lid % 16u;
+        let lr0 = row_slot * 4u;
+        let lr1 = lr0 + 1u;
+        let lr2 = lr0 + 2u;
+        let lr3 = lr0 + 3u;
+        let lt0 = token_slot * 4u;
+        let lt1 = lt0 + 1u;
+        let lt2 = lt0 + 2u;
+        let lt3 = lt0 + 3u;
+        let row0 = group.y * GEMM_BM + lr0;
+        let token0 = group.x * GEMM_BT + lt0;
 
         let total_sbs = params.cols / 256u;
         let split_k = max(params.split_k, 1u);
@@ -692,6 +712,20 @@ pub fn gemm_q4k_shader_source() -> String {
         let r3 = min(row0 + 3u, last_row);
         let w_row_stride = total_sbs * 8u;
         let ss = params.scales_stride;
+
+        // 协同装填映射：256 线程 = 64 行 x 4 vec4，每线程恰好 1 个 vec4。
+        let load_idx = lid / 4u;
+        let load_v4 = lid % 4u;
+        let load_row = group.y * GEMM_BM + load_idx;
+        let load_tok = group.x * GEMM_BT + load_idx;
+        let w_ok = load_row < params.rows;
+        let x_ok = load_tok < params.tokens;
+        let v4_dst = load_idx * 17u + load_v4 * 4u;
+        // v4=0,1 -> 低 nibble 流（sub_lo），v4=2,3 -> 高 nibble 流（sub_hi）。
+        let sc_dst = load_idx * 2u + (load_v4 >> 1u);
+        let h = load_v4 & 1u;
+        let is_hi = (load_v4 >> 1u) != 0u;
+        let even_v4 = (load_v4 & 1u) == 0u;
         let mask_lo = vec4<u32>(0x0f0f0f0fu);
         let shift4 = vec4<u32>(4u);
 
@@ -708,89 +742,109 @@ pub fn gemm_q4k_shader_source() -> String {
                 bitcast<f32>(input[at2 + ab].x),
                 bitcast<f32>(input[at3 + ab].x),
             );
-"#,
-    );
-    for r in 0..4 {
-        writeln!(
-            s,
-            "            let scb{r} = r{r} * ss + sb * 4u;
-            let dm{r} = unpack2x16float(weight_scale[scb{r}]);
-            let s0_{r} = weight_scale[scb{r} + 1u]; let s1_{r} = weight_scale[scb{r} + 2u]; let s2_{r} = weight_scale[scb{r} + 3u];
-            let scl{r} = s0_{r} & 0x3f3f3f3fu; let ml{r} = s1_{r} & 0x3f3f3f3fu;
-            let sch{r} = (s2_{r} & 0x0f0f0f0fu) | ((s0_{r} >> 2u) & 0x30303030u);
-            let mh{r} = ((s2_{r} >> 4u) & 0x0f0f0f0fu) | ((s1_{r} >> 2u) & 0x30303030u);
-            let wb{r} = r{r} * w_row_stride + sb * 8u;"
-        )
-        .unwrap();
-    }
-    s.push_str(
-        r#"
-            for (var gp = 0u; gp < 4u; gp++) {
-                let sub_lo = gp * 2u;
-                let sub_hi = sub_lo + 1u;
-                let sh = (gp & 1u) * 16u;
-                let b_idx = ab + 1u + (gp >> 1u);
-                let bv0 = input[at0 + b_idx]; let bv1 = input[at1 + b_idx];
-                let bv2 = input[at2 + b_idx]; let bv3 = input[at3 + b_idx];
-                let odd_gp = (gp & 1u) != 0u;
-                let bs0 = vec4<f32>(
-                    f32(bitcast<i32>(select(bv0.x, bv0.z, odd_gp))),
-                    f32(bitcast<i32>(select(bv1.x, bv1.z, odd_gp))),
-                    f32(bitcast<i32>(select(bv2.x, bv2.z, odd_gp))),
-                    f32(bitcast<i32>(select(bv3.x, bv3.z, odd_gp))),
-                );
-                let bs1 = vec4<f32>(
-                    f32(bitcast<i32>(select(bv0.y, bv0.w, odd_gp))),
-                    f32(bitcast<i32>(select(bv1.y, bv1.w, odd_gp))),
-                    f32(bitcast<i32>(select(bv2.y, bv2.w, odd_gp))),
-                    f32(bitcast<i32>(select(bv3.y, bv3.w, odd_gp))),
-                );
-"#,
-    );
-    for r in 0..4 {
-        writeln!(
-            s,
-            "                let scw{r} = select(scl{r}, sch{r}, gp >= 2u);
-                let mw{r} = select(ml{r}, mh{r}, gp >= 2u);
-                let sc0_{r} = i32((scw{r} >> sh) & 0xffu); let sc1_{r} = i32((scw{r} >> (sh + 8u)) & 0xffu);
-                let m0_{r} = f32((mw{r} >> sh) & 0xffu); let m1_{r} = f32((mw{r} >> (sh + 8u)) & 0xffu);
-                acc{r} -= (bs0 * m0_{r} + bs1 * m1_{r}) * (dm{r}.y * dx);"
-        )
-        .unwrap();
-    }
-    s.push_str(
-        r#"
-                for (var h = 0u; h < 2u; h++) {
-                    let xlo_off = ab + 3u + sub_lo * 2u + h;
-                    let xhi_off = ab + 3u + sub_hi * 2u + h;
-                    let al0 = input[at0 + xlo_off]; let ah0 = input[at0 + xhi_off];
-                    let al1 = input[at1 + xlo_off]; let ah1 = input[at1 + xhi_off];
-                    let al2 = input[at2 + xlo_off]; let ah2 = input[at2 + xhi_off];
-                    let al3 = input[at3 + xlo_off]; let ah3 = input[at3 + xhi_off];
-                    let w_off = gp * 2u + h;
-"#,
-    );
-    for r in 0..4 {
-        writeln!(
-            s,
-            "                    let w{r} = weight[wb{r} + w_off];
-                    let wl{r} = w{r} & mask_lo; let wh{r} = (w{r} >> shift4) & mask_lo;
-                    let iv{r} = vec4<i32>(
-                        dot4(wl{r}, al0) * sc0_{r} + dot4(wh{r}, ah0) * sc1_{r},
-                        dot4(wl{r}, al1) * sc0_{r} + dot4(wh{r}, ah1) * sc1_{r},
-                        dot4(wl{r}, al2) * sc0_{r} + dot4(wh{r}, ah2) * sc1_{r},
-                        dot4(wl{r}, al3) * sc0_{r} + dot4(wh{r}, ah3) * sc1_{r},
-                    );
-                    acc{r} += vec4<f32>(iv{r}) * (dm{r}.x * dx);"
-        )
-        .unwrap();
-    }
-    s.push_str(
-        r#"                }
+            let dm0 = unpack2x16float(weight_scale[r0 * ss + sb * 4u]);
+            let dm1 = unpack2x16float(weight_scale[r1 * ss + sb * 4u]);
+            let dm2 = unpack2x16float(weight_scale[r2 * ss + sb * 4u]);
+            let dm3 = unpack2x16float(weight_scale[r3 * ss + sb * 4u]);
+
+            var sb_acc0 = vec4<i32>(0);
+            var sb_acc1 = vec4<i32>(0);
+            var sb_acc2 = vec4<i32>(0);
+            var sb_acc3 = vec4<i32>(0);
+            var sb_min0 = vec4<i32>(0);
+            var sb_min1 = vec4<i32>(0);
+            var sb_min2 = vec4<i32>(0);
+            var sb_min3 = vec4<i32>(0);
+
+            // scl/ml（sub 0..3）与 sch/mh（sub 4..7）每 super-block 只解包一次。
+            var scl = 0u;
+            var ml = 0u;
+            var sch = 0u;
+            var mh = 0u;
+            if (w_ok && even_v4) {
+                let sc_sb = load_row * ss + sb * 4u;
+                let s0 = weight_scale[sc_sb + 1u];
+                let s1 = weight_scale[sc_sb + 2u];
+                let s2 = weight_scale[sc_sb + 3u];
+                scl = s0 & 0x3f3f3f3fu;
+                ml = s1 & 0x3f3f3f3fu;
+                sch = (s2 & 0x0f0f0f0fu) | ((s0 >> 2u) & 0x30303030u);
+                mh = ((s2 >> 4u) & 0x0f0f0f0fu) | ((s1 >> 2u) & 0x30303030u);
             }
+
+            for (var q = 0u; q < 4u; q++) {
+                if (w_ok) {
+                    // h 选 quarter 内第几个 vec4：其低 nibble 是 sub_lo 的权重、
+                    // 高 nibble 是 sub_hi 的权重（GGUF q4_K 的 nibble 布局）。
+                    let raw = weight[load_row * w_row_stride + sb * 8u + q * 2u + h];
+                    let wu = select(raw & mask_lo, (raw >> shift4) & mask_lo, is_hi);
+                    w_smem[v4_dst] = wu.x;
+                    w_smem[v4_dst + 1u] = wu.y;
+                    w_smem[v4_dst + 2u] = wu.z;
+                    w_smem[v4_dst + 3u] = wu.w;
+                    // 每 slot 只让偶数 lane 写（v4=0 -> slot0，v4=2 -> slot1）。
+                    if (even_v4) {
+                        let scw = select(scl, sch, q >= 2u);
+                        let mw = select(ml, mh, q >= 2u);
+                        let bit_sh = (q & 1u) * 16u + (load_v4 >> 1u) * 8u;
+                        w_sc_smem[sc_dst] = i32((scw >> bit_sh) & 0xffu);
+                        w_m_smem[sc_dst] = i32((mw >> bit_sh) & 0xffu);
+                    }
+                } else {
+                    w_smem[v4_dst] = 0u;
+                    w_smem[v4_dst + 1u] = 0u;
+                    w_smem[v4_dst + 2u] = 0u;
+                    w_smem[v4_dst + 3u] = 0u;
+                    if (even_v4) {
+                        w_sc_smem[sc_dst] = 0;
+                        w_m_smem[sc_dst] = 0;
+                    }
+                }
+                if (x_ok) {
+                    let xv = input[load_tok * act_vec4_stride + ab + 3u + q * 4u + load_v4];
+                    x_smem[v4_dst] = xv.x;
+                    x_smem[v4_dst + 1u] = xv.y;
+                    x_smem[v4_dst + 2u] = xv.z;
+                    x_smem[v4_dst + 3u] = xv.w;
+                    if (even_v4) {
+                        let bv = input[load_tok * act_vec4_stride + ab + 1u + (q >> 1u)];
+                        let odd_q = (q & 1u) != 0u;
+                        let b_lo = bitcast<i32>(select(bv.x, bv.z, odd_q));
+                        let b_hi = bitcast<i32>(select(bv.y, bv.w, odd_q));
+                        x_bs_smem[sc_dst] = select(b_lo, b_hi, is_hi);
+                    }
+                } else {
+                    x_smem[v4_dst] = 0u;
+                    x_smem[v4_dst + 1u] = 0u;
+                    x_smem[v4_dst + 2u] = 0u;
+                    x_smem[v4_dst + 3u] = 0u;
+                    if (even_v4) {
+                        x_bs_smem[sc_dst] = 0;
+                    }
+                }
+                workgroupBarrier();
+"#,
+    );
+    // 计算相：D 项 2 个 scale 组 x 8 个 u32 字全部展开；m 项与 bsum32 用精确 i32。
+    push_gemm_compute_groups(&mut s, &[(2, 8), (2, 8)]);
+    s.push_str(
+        r#"                let bs0 = vec4<i32>(x_bs_smem[lt0 * 2u], x_bs_smem[lt1 * 2u], x_bs_smem[lt2 * 2u], x_bs_smem[lt3 * 2u]);
+                let bs1 = vec4<i32>(x_bs_smem[lt0 * 2u + 1u], x_bs_smem[lt1 * 2u + 1u], x_bs_smem[lt2 * 2u + 1u], x_bs_smem[lt3 * 2u + 1u]);
+                sb_min0 += bs0 * w_m_smem[lr0 * 2u] + bs1 * w_m_smem[lr0 * 2u + 1u];
+                sb_min1 += bs0 * w_m_smem[lr1 * 2u] + bs1 * w_m_smem[lr1 * 2u + 1u];
+                sb_min2 += bs0 * w_m_smem[lr2 * 2u] + bs1 * w_m_smem[lr2 * 2u + 1u];
+                sb_min3 += bs0 * w_m_smem[lr3 * 2u] + bs1 * w_m_smem[lr3 * 2u + 1u];
+                workgroupBarrier();
+            }
+
+            acc0 += (vec4<f32>(sb_acc0) * dm0.x - vec4<f32>(sb_min0) * dm0.y) * dx;
+            acc1 += (vec4<f32>(sb_acc1) * dm1.x - vec4<f32>(sb_min1) * dm1.y) * dx;
+            acc2 += (vec4<f32>(sb_acc2) * dm2.x - vec4<f32>(sb_min2) * dm2.y) * dx;
+            acc3 += (vec4<f32>(sb_acc3) * dm3.x - vec4<f32>(sb_min3) * dm3.y) * dx;
         }
 
         let out_base = split_id * params.split_plane + token0 * params.out_stride + params.row_offset + row0;
+        let tok_ok0 = token0 + 0u < params.tokens;
         let tok_ok1 = token0 + 1u < params.tokens;
         let tok_ok2 = token0 + 2u < params.tokens;
         let tok_ok3 = token0 + 3u < params.tokens;
@@ -800,7 +854,7 @@ pub fn gemm_q4k_shader_source() -> String {
         writeln!(
             s,
             "        if (row0 + {r}u < params.rows) {{
-            output[out_base + {r}u] = bitcast<u32>(acc{r}.x);
+            if (tok_ok0) {{ output[out_base + {r}u] = bitcast<u32>(acc{r}.x); }}
             if (tok_ok1) {{ output[out_base + 1u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.y); }}
             if (tok_ok2) {{ output[out_base + 2u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.z); }}
             if (tok_ok3) {{ output[out_base + 3u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.w); }}
@@ -808,10 +862,7 @@ pub fn gemm_q4k_shader_source() -> String {
         )
         .unwrap();
     }
-    s.push_str(
-        "    }
-",
-    );
+    s.push_str("    }\n");
     s
 }
 

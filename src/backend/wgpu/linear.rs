@@ -600,11 +600,11 @@ impl LinearGroup {
             && self.quant == QuantType::Q8_0
             && self.core.gemm_pipeline.is_some()
             && !no_gemm;
-        let q4k_gemm = tokens > 1
+        let k_gemm_tokens = tokens >= GEMM_MIN_TOKENS;
+        let q4k_gemm = k_gemm_tokens
             && self.quant == QuantType::Q4_K
             && self.core.gemm_q4k_pipeline.is_some()
             && !no_gemm;
-        let k_gemm_tokens = tokens >= GEMM_MIN_TOKENS;
         let q6k_gemm = k_gemm_tokens
             && self.quant == QuantType::Q6_K
             && self.core.gemm_q6k_pipeline.is_some()
@@ -683,11 +683,8 @@ impl LinearGroup {
                     && chunk.split_bind_group.is_some()
                     && self.split_reduce.is_some()
                     && max_sk > 1;
-                let (row_tile, token_tile) = if q6k_gemm || iq2s_gemm || iq3s_gemm {
-                    (GEMM_K_ROWS, GEMM_K_TOKENS)
-                } else {
-                    (GEMM_ROWS, GEMM_TOKENS)
-                };
+                // 四种 K 量化现在共用 BM=64 x BT=64 的协同装填 kernel。
+                let (row_tile, token_tile) = (GEMM_K_ROWS, GEMM_K_TOKENS);
                 let base = rows.div_ceil(row_tile) * tokens.div_ceil(token_tile);
                 let split_k = if can_split && base < TARGET_SPLIT_K_WGS {
                     TARGET_SPLIT_K_WGS.div_ceil(base).clamp(1, max_sk)

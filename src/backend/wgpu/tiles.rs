@@ -14,15 +14,16 @@ pub(super) const DECODE_LANES_PER_ROW: u32 = 32;
 pub(super) const GEMM_ROWS: u32 = 64;
 pub(super) const GEMM_TOKENS: u32 = 32;
 
-/// K 量化（Q6_K / IQ2_S / IQ3_S）共用 prefill GEMM 的行 / token 分块（shader 里
-/// 是 `gemm_q6k_shader_source` / `gemm_iq2s_shader_source` / `gemm_iq3s_shader_source`
-/// 的 `GEMM_BM` / `GEMM_BT`）：BT=64 让 256 线程的协同装填恰好每线程 1 个 vec4。
+/// K 量化（Q4_K / Q6_K / IQ2_S / IQ3_S）共用 prefill GEMM 的行 / token 分块（shader 里
+/// 是 `gemm_q4k_shader_source` / `gemm_q6k_shader_source` / `gemm_iq2s_shader_source` /
+/// `gemm_iq3s_shader_source` 的 `GEMM_BM` / `GEMM_BT`）：BT=64 让 256 线程的协同装填
+/// 恰好每线程 1 个 vec4。
 pub(super) const GEMM_K_ROWS: u32 = 64;
 pub(super) const GEMM_K_TOKENS: u32 = 64;
 
-/// K 量化 GEMM 的最低 token 数：BT=64 kernel 每个 64 行 tile 的协同装填与解包
-/// 成本和 token 数基本无关（无效 token 列照样参与计算），prefill 128-token 分块
-/// 剩下的 2~7 个尾 token 走 decode kernel（按 token 线性扩展）反而更快。
+/// K 量化 GEMM 的最低 token 数：BT=64 kernel（Q4_K / Q6_K / IQ2_S / IQ3_S）每个
+/// 64 行 tile 的协同装填与解包成本和 token 数基本无关（无效 token 列照样参与计算），
+/// prefill 128-token 分块剩下的 2~7 个尾 token 走 decode kernel（按 token 线性扩展）反而更快。
 pub(super) const GEMM_MIN_TOKENS: u32 = 8;
 
 /// 宽变体 GEMM 的行数（shader 里是 `GEMM_BM`）。

@@ -1387,20 +1387,9 @@ fn shader_tiles_match_rust() {
             "{name} decode LANES_PER_ROW"
         );
     }
-    for (name, gemm) in [("q4k", super::super::wgpu_shader::gemm_q4k_shader_source())] {
-        assert_eq!(
-            wgsl_const(&gemm, "GEMM_BM"),
-            super::tiles::GEMM_ROWS,
-            "{name} GEMM_BM"
-        );
-        assert_eq!(
-            wgsl_const(&gemm, "GEMM_BT"),
-            super::tiles::GEMM_TOKENS,
-            "{name} GEMM_BT"
-        );
-    }
-    // K 量化（Q6_K / IQ2_S / IQ3_S）共用 BM=64 x BT=64 的协同装填分块。
+    // K 量化（Q4_K / Q6_K / IQ2_S / IQ3_S）共用 BM=64 x BT=64 的协同装填分块。
     for (name, gemm) in [
+        ("q4k", super::super::wgpu_shader::gemm_q4k_shader_source()),
         ("q6k", super::super::wgpu_shader::gemm_q6k_shader_source()),
         ("iq2s", super::super::wgpu_shader::gemm_iq2s_shader_source()),
         ("iq3s", super::super::wgpu_shader::gemm_iq3s_shader_source()),
@@ -1524,6 +1513,9 @@ fn k_quant_gemm_matches_cpu() {
     let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q4_K_M.gguf").unwrap();
     for (name, tensor, tokens) in [
         ("ffn_gate_q4k", &model.layers[0].gate, 2usize),
+        ("ffn_gate_q4k_64", &model.layers[0].gate, 64usize),
+        // 70 = 64 + 6：检验 BT=64 尾 tile 的越界 store 守卫 + Split-K。
+        ("ffn_gate_q4k_70", &model.layers[0].gate, 70usize),
         ("ffn_down_q6k", &model.layers[0].down, 2usize),
         ("ffn_down_q6k_splitk", &model.layers[0].down, 64usize),
         // 70 = 64 + 6：检验 BT=64 尾 tile 的越界 store 守卫 + Split-K。
