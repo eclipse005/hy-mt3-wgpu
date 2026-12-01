@@ -820,3 +820,105 @@ fn q8_gemm_case(model: &HunyuanDense, name: &str, tensor: &crate::model::QuantTe
         "{name} per_token={per_token:?}"
     );
 }
+
+#[test]
+#[ignore = "requires a local GGUF and a wgpu adapter"]
+fn q8_gemm_microbenchmark() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q8_0.gguf").unwrap();
+    let tokens = 31usize;
+    let core = Arc::new(
+        WgpuCore::new(
+            None,
+            64,
+            128,
+            model.config.head_count,
+            model.config.rope_theta,
+            32,
+        )
+        .unwrap(),
+    );
+    for (name, tensor) in [
+        ("blk.0.ffn_gate.weight", &model.layers[0].gate),
+        ("blk.0.attn_q.weight", &model.layers[0].q),
+        ("blk.0.ffn_down.weight", &model.layers[0].down),
+        ("token_embd.weight", &model.token_embd),
+    ] {
+        let rows = tensor.rows();
+        let cols = tensor.cols();
+        let input = vec![0.01f32; cols * 32];
+        let input_buffer = f32_buffer(&core, &input);
+        let output_buffer = storage_buffer(
+            &core.device,
+            "gemm-bench-output",
+            rows * 32 * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let linear =
+            WgpuLinear::new(core.clone(), &model, tensor, &input_buffer, &output_buffer, 32).unwrap();
+        for _ in 0..2 {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                linear.record(&mut pass, tokens);
+            }
+            core.queue.submit([encoder.finish()]);
+            core.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let rounds = 5;
+        for _ in 0..rounds {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                linear.record(&mut pass, tokens);
+            }
+            core.queue.submit([encoder.finish()]);
+            core.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let ms = started.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        let macs = rows as f64 * cols as f64 * tokens as f64;
+        let weight_mb = rows as f64 * cols as f64 * 34.0 / 32.0 / 1e6;
+        println!(
+            "{name} {rows}x{cols} x{tokens}: {ms:.3} ms  {:.2} TMAC/s  weight {:.1} MB read {:.0} GB/s",
+            macs / ms / 1e9,
+            weight_mb,
+            weight_mb / ms
+        );
+    }
+}
+
+#[test]
+fn shader_sources_validate() {
+    for (name, source) in [
+        ("linear_f32", super::super::wgpu_shader::shader_source(crate::gguf::QuantType::F32)),
+        ("linear_q8", super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0)),
+        ("gemm", super::super::wgpu_shader::gemm_shader_source()),
+        ("gemm_wide", super::super::wgpu_shader::gemm_wide_shader_source()),
+        ("ops", super::super::wgpu_ops::shader_source()),
+        (
+            "activation_q8",
+            super::super::wgpu_activation::shader_source(crate::gguf::QuantType::Q8_0),
+        ),
+        (
+            "activation_q4k",
+            super::super::wgpu_activation::shader_source(crate::gguf::QuantType::Q4_K),
+        ),
+    ] {
+        let module = match naga::front::wgsl::parse_str(&source) {
+            Ok(module) => module,
+            Err(error) => panic!("{name}: {}", error.emit_to_string(&source)),
+        };
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        if let Err(error) = validator.validate(&module) {
+            panic!("{name}: {error:?}");
+        }
+    }
+    println!("all shader sources validate");
+}

@@ -92,6 +92,7 @@ pub(super) struct WgpuCore {
     pub(super) linear_layout: BindGroupLayout,
     pub(super) linear_pipelines: HashMap<QuantType, ComputePipeline>,
     pub(super) gemm_pipeline: ComputePipeline,
+    pub(super) gemm_wide_pipeline: ComputePipeline,
     pub(super) activation_layout: BindGroupLayout,
     pub(super) activation_pipelines: HashMap<QuantType, ComputePipeline>,
     pub(super) ops_layout: BindGroupLayout,
@@ -192,6 +193,22 @@ impl WgpuCore {
             layout: Some(&linear_pipeline_layout),
             module: &gemm_module,
             entry_point: Some("linear_q8_gemm"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+
+        let gemm_wide_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hy-mt3-gemm-wide-shader"),
+            source: ShaderSource::Wgsl(wgpu_shader::gemm_wide_shader_source().into()),
+        });
+        let gemm_wide_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("hy-mt3-gemm-wide-pipeline"),
+            layout: Some(&linear_pipeline_layout),
+            module: &gemm_wide_module,
+            entry_point: Some("linear_q8_gemm_wide"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 zero_initialize_workgroup_memory: false,
                 ..Default::default()
@@ -342,6 +359,7 @@ impl WgpuCore {
             linear_layout,
             linear_pipelines,
             gemm_pipeline,
+            gemm_wide_pipeline,
             activation_layout,
             activation_pipelines,
             ops_layout,

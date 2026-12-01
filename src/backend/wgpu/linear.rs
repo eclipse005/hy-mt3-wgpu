@@ -15,7 +15,10 @@ use crate::model::{HunyuanDense, QuantTensor};
 const MAX_WEIGHT_CHUNK: usize = 64 * 1024 * 1024;
 const Q8_ROWS_PER_WG: u32 = 8;
 const GEMM_BM: u32 = 64;
+const GEMM_WIDE_BM: u32 = 128;
 const GEMM_BT: u32 = 32;
+/// 行数达到这个量级才用 BM=128 的宽变体，否则 workgroup 数太少撑不满 GPU。
+const GEMM_WIDE_MIN_ROWS: usize = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -264,7 +267,14 @@ impl WgpuLinear {
             && std::env::var_os("HY_NO_GEMM").is_none();
         for chunk in &self.chunks {
             pass.set_bind_group(0, &chunk.bind_group, &[]);
-            if gemm {
+            if gemm && chunk.rows >= GEMM_WIDE_MIN_ROWS {
+                pass.set_pipeline(&self.core.gemm_wide_pipeline);
+                pass.dispatch_workgroups(
+                    (chunk.rows as u32).div_ceil(GEMM_WIDE_BM),
+                    tokens.div_ceil(GEMM_BT),
+                    1,
+                );
+            } else if gemm {
                 pass.set_pipeline(&self.core.gemm_pipeline);
                 pass.dispatch_workgroups(
                     (chunk.rows as u32).div_ceil(GEMM_BM),
