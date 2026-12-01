@@ -48,6 +48,7 @@ pub(crate) struct WgpuBackend {
     readback: Buffer,
     capacity: usize,
     chunk: usize,
+    step: usize,
     qkv_stride: usize,
     position: usize,
 }
@@ -63,6 +64,14 @@ impl WgpuBackend {
         }
         let cfg = &model.config;
         let chunk = CHUNK.min(capacity).max(1);
+        // 非 Q8_0 走通用 kernel，单 token 成本高一个数量级：一块太大就会撞上
+        // Windows 的 2 秒 TDR（实测 101 token / 17.5 t/s ≈ 5.8 s → 设备丢失）。
+        // 这里按「一块的执行时间要留在 TDR 以内」来收窄，与具体 GPU 无关。
+        let step = if model.layers[0].q.quant() == crate::gguf::QuantType::Q8_0 {
+            chunk
+        } else {
+            chunk.min(16)
+        };
         let core = Arc::new(WgpuCore::new(
             adapter_name,
             capacity,
@@ -345,6 +354,7 @@ impl WgpuBackend {
             readback,
             capacity,
             chunk,
+            step,
             qkv_stride: qkv_stride / chunk,
             position: 0,
         })
@@ -430,7 +440,7 @@ impl Backend for WgpuBackend {
     }
 
     fn chunk_size(&self) -> usize {
-        self.chunk
+        self.step
     }
 
     fn forward_chunk(
