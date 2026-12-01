@@ -78,6 +78,7 @@ impl WgpuBackend {
         let fast_quant = |quant| match quant {
             crate::gguf::QuantType::Q8_0 => true,
             crate::gguf::QuantType::Q4_K => core.q4k_dp4a,
+            crate::gguf::QuantType::Q6_K => core.q6k_dp4a,
             _ => false,
         };
         let all_fast = fast_quant(model.token_embd.quant())

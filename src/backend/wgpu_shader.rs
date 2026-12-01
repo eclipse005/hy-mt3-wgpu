@@ -6,6 +6,7 @@ pub fn entry_point(quant: QuantType) -> &'static str {
     match quant {
         QuantType::Q8_0 => "linear_q8_dp4a",
         QuantType::Q4_K => "linear_q4k_dp4a",
+        QuantType::Q6_K => "linear_q6k_dp4a",
         _ => "linear",
     }
 }
@@ -39,6 +40,18 @@ const Q8_COMMON: &str = r#"    struct Params {
     fn dot4(w: vec4<u32>, x: vec4<u32>) -> i32 {
         return dot4I8Packed(w.x, x.x) + dot4I8Packed(w.y, x.y)
              + dot4I8Packed(w.z, x.z) + dot4I8Packed(w.w, x.w);
+    }
+
+    fn unpack_i16_lo(w: u32) -> i32 {
+        return extractBits(bitcast<i32>(w), 0u, 16u);
+    }
+
+    fn unpack_i16_hi(w: u32) -> i32 {
+        return extractBits(bitcast<i32>(w), 16u, 16u);
+    }
+
+    fn bsum32(w: u32) -> i32 {
+        return unpack_i16_lo(w) + unpack_i16_hi(w);
     }"#;
 
 const Q8_DECODE: &str = r#"
@@ -762,6 +775,239 @@ pub fn gemm_q4k_shader_source() -> String {
     s
 }
 
+// Q6_K decode: 8 行/WG、1 warp/行、8 lane 合并读一个 192B super-block（4 super-blocks/iter）。
+// 每个 lane 负责 32 权重（2 个 16-元素子块），用 Q8_K 的 bsum16 省掉逐权重 -32。
+const Q6K_DECODE: &str = r#"
+    const ROWS_PER_WG: u32 = 8u;
+    const LANES_PER_ROW: u32 = 32u;
+    const Q6K_ACT_VEC4: u32 = 19u;
+    const TILE_SB: u32 = 8u;
+    var<workgroup> x_smem: array<vec4<u32>, 152>;
+
+    @compute @workgroup_size(256, 1, 1)
+    fn linear_q6k_dp4a(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_in_wg = lid / LANES_PER_ROW;
+        let lane = lid % LANES_PER_ROW;
+        let row = group.x * ROWS_PER_WG + row_in_wg;
+        let valid = row < params.rows;
+        let total_sbs = params.cols / 256u;
+        let sb_slot = lane >> 3u;
+        let g = lane & 7u;
+
+        let qs_row = row * (total_sbs * 16u);
+        let sc_row = row * params.scales_stride;
+        let act_base = group.y * (params.act_stride / 4u);
+
+        var acc = 0.0;
+        for (var tile_start = 0u; tile_start < total_sbs; tile_start += TILE_SB) {
+            let tile_sbs = min(TILE_SB, total_sbs - tile_start);
+            let tile_vec4 = tile_sbs * Q6K_ACT_VEC4;
+            let src = act_base + tile_start * Q6K_ACT_VEC4;
+            for (var i = lid; i < tile_vec4; i += 256u) {
+                x_smem[i] = input[src + i];
+            }
+            workgroupBarrier();
+            if (valid) {
+                for (var local_sb = sb_slot; local_sb < tile_sbs; local_sb += 4u) {
+                    let sb = tile_start + local_sb;
+                    let sc_base = sc_row + sb * 5u;
+                    let d_w = unpack2x16float(weight_scale[sc_base]).x;
+                    let sc_w = weight_scale[sc_base + 1u + (g >> 1u)];
+                    let sh = (g & 1u) * 16u;
+                    let sc0 = extractBits(bitcast<i32>(sc_w), sh, 8u);
+                    let sc1 = extractBits(bitcast<i32>(sc_w), sh + 8u, 8u);
+
+                    let w_sb = qs_row + sb * 16u;
+                    let odd_g = (g & 1u) != 0u;
+                    let u_lo = weight[w_sb + g * 2u];
+                    let u_hi = weight[w_sb + g * 2u + 1u];
+
+                    let ab = local_sb * Q6K_ACT_VEC4;
+                    let d_x = bitcast<f32>(x_smem[ab].x);
+                    let bvec = x_smem[ab + 1u + (g >> 2u)];
+                    let bw = select(
+                        select(bvec.x, bvec.y, odd_g),
+                        select(bvec.z, bvec.w, odd_g),
+                        (g & 2u) != 0u,
+                    );
+                    let b0 = unpack_i16_lo(bw);
+                    let b1 = unpack_i16_hi(bw);
+
+                    let x_lo = x_smem[ab + 3u + g * 2u];
+                    let x_hi = x_smem[ab + 3u + g * 2u + 1u];
+
+                    let s_i = (dot4(u_lo, x_lo) - b0 * 32) * sc0
+                            + (dot4(u_hi, x_hi) - b1 * 32) * sc1;
+                    acc += f32(s_i) * (d_w * d_x);
+                }
+            }
+            workgroupBarrier();
+        }
+
+        partial[lid] = acc;
+        workgroupBarrier();
+        for (var stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { partial[lid] += partial[lid + stride]; }
+            workgroupBarrier();
+        }
+        if (valid && lane == 0u) {
+            output[group.y * params.out_stride + params.row_offset + row] = bitcast<u32>(partial[lid]);
+        }
+    }"#;
+
+fn q6_k_dp4a_shader() -> String {
+    format!("{Q8_COMMON}
+{Q6K_DECODE}")
+}
+
+/// Q6_K prefill GEMM：4 行 × 4 token（BM=64, BT=32, WG=128），支持 Split-K。
+pub fn gemm_q6k_shader_source() -> String {
+    let mut s = String::with_capacity(8192);
+    s.push_str(Q8_COMMON);
+    s.push_str(
+        r#"
+    const GEMM_BM: u32 = 64u;
+    const GEMM_BT: u32 = 32u;
+    const Q6K_ACT_VEC4: u32 = 19u;
+
+    @compute @workgroup_size(16, 8, 1)
+    fn linear_q6k_gemm(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_slot = lid / 8u;
+        let token_slot = lid % 8u;
+        let row0 = group.y * GEMM_BM + row_slot * 4u;
+        let token0 = group.x * GEMM_BT + token_slot * 4u;
+        if (row0 >= params.rows || token0 >= params.tokens) { return; }
+
+        let total_sbs = params.cols / 256u;
+        let split_k = max(params.split_k, 1u);
+        let split_id = group.z;
+        let sbs_per_split = (total_sbs + split_k - 1u) / split_k;
+        let sb_start = split_id * sbs_per_split;
+        let sb_end = min(sb_start + sbs_per_split, total_sbs);
+
+        let last_row = params.rows - 1u;
+        let last_token = params.tokens - 1u;
+        let act_vec4_stride = params.act_stride / 4u;
+        let at0 = min(token0 + 0u, last_token) * act_vec4_stride;
+        let at1 = min(token0 + 1u, last_token) * act_vec4_stride;
+        let at2 = min(token0 + 2u, last_token) * act_vec4_stride;
+        let at3 = min(token0 + 3u, last_token) * act_vec4_stride;
+
+        let r0 = min(row0 + 0u, last_row);
+        let r1 = min(row0 + 1u, last_row);
+        let r2 = min(row0 + 2u, last_row);
+        let r3 = min(row0 + 3u, last_row);
+        let w_row_stride = total_sbs * 16u;
+        let ss = params.scales_stride;
+
+        var acc0 = vec4<f32>(0.0);
+        var acc1 = vec4<f32>(0.0);
+        var acc2 = vec4<f32>(0.0);
+        var acc3 = vec4<f32>(0.0);
+
+        for (var sb = sb_start; sb < sb_end; sb++) {
+            let ab = sb * Q6K_ACT_VEC4;
+            let dx = vec4<f32>(
+                bitcast<f32>(input[at0 + ab].x),
+                bitcast<f32>(input[at1 + ab].x),
+                bitcast<f32>(input[at2 + ab].x),
+                bitcast<f32>(input[at3 + ab].x),
+            );
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "            let scb{r} = r{r} * ss + sb * 5u;
+            let d{r} = unpack2x16float(weight_scale[scb{r}]).x;
+            let wb{r} = r{r} * w_row_stride + sb * 16u;"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+            for (var gp = 0u; gp < 4u; gp++) {
+                let b_idx = ab + 1u + (gp >> 1u);
+                let bv0 = input[at0 + b_idx]; let bv1 = input[at1 + b_idx];
+                let bv2 = input[at2 + b_idx]; let bv3 = input[at3 + b_idx];
+                let odd_gp = (gp & 1u) != 0u;
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "                let scw{r} = weight_scale[scb{r} + 1u + gp];"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+                for (var h = 0u; h < 2u; h++) {
+                    let g = gp * 2u + h;
+                    let odd_h = h != 0u;
+                    let sh = h * 16u;
+                    let bw0 = select(select(bv0.x, bv0.y, odd_h), select(bv0.z, bv0.w, odd_h), odd_gp);
+                    let bw1 = select(select(bv1.x, bv1.y, odd_h), select(bv1.z, bv1.w, odd_h), odd_gp);
+                    let bw2 = select(select(bv2.x, bv2.y, odd_h), select(bv2.z, bv2.w, odd_h), odd_gp);
+                    let bw3 = select(select(bv3.x, bv3.y, odd_h), select(bv3.z, bv3.w, odd_h), odd_gp);
+                    let b0 = vec4<i32>(unpack_i16_lo(bw0), unpack_i16_lo(bw1), unpack_i16_lo(bw2), unpack_i16_lo(bw3));
+                    let b1 = vec4<i32>(unpack_i16_hi(bw0), unpack_i16_hi(bw1), unpack_i16_hi(bw2), unpack_i16_hi(bw3));
+
+                    let xlo_off = ab + 3u + g * 2u;
+                    let xhi_off = xlo_off + 1u;
+                    let xl0 = input[at0 + xlo_off]; let xh0 = input[at0 + xhi_off];
+                    let xl1 = input[at1 + xlo_off]; let xh1 = input[at1 + xhi_off];
+                    let xl2 = input[at2 + xlo_off]; let xh2 = input[at2 + xhi_off];
+                    let xl3 = input[at3 + xlo_off]; let xh3 = input[at3 + xhi_off];
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "                    let sc0_{r} = extractBits(bitcast<i32>(scw{r}), sh, 8u);
+                    let sc1_{r} = extractBits(bitcast<i32>(scw{r}), sh + 8u, 8u);
+                    let ulo{r} = weight[wb{r} + g * 2u];
+                    let uhi{r} = weight[wb{r} + g * 2u + 1u];
+                    let dlo{r} = vec4<i32>(dot4(ulo{r}, xl0), dot4(ulo{r}, xl1), dot4(ulo{r}, xl2), dot4(ulo{r}, xl3)) - b0 * 32;
+                    let dhi{r} = vec4<i32>(dot4(uhi{r}, xh0), dot4(uhi{r}, xh1), dot4(uhi{r}, xh2), dot4(uhi{r}, xh3)) - b1 * 32;
+                    acc{r} += vec4<f32>(dlo{r} * sc0_{r} + dhi{r} * sc1_{r}) * (d{r} * dx);"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"                }
+            }
+        }
+
+        let out_base = split_id * params.split_plane + token0 * params.out_stride + params.row_offset + row0;
+        let tok_ok1 = token0 + 1u < params.tokens;
+        let tok_ok2 = token0 + 2u < params.tokens;
+        let tok_ok3 = token0 + 3u < params.tokens;
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "        if (row0 + {r}u < params.rows) {{
+            output[out_base + {r}u] = bitcast<u32>(acc{r}.x);
+            if (tok_ok1) {{ output[out_base + 1u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.y); }}
+            if (tok_ok2) {{ output[out_base + 2u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.z); }}
+            if (tok_ok3) {{ output[out_base + 3u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.w); }}
+        }}"
+        )
+        .unwrap();
+    }
+    s.push_str("    }
+");
+    s
+}
+
 pub fn reduce_splitk_shader_source() -> String {
     r#"
 struct ReduceParams {
@@ -822,6 +1068,7 @@ pub fn shader_source(quant: QuantType) -> String {
     match quant {
         QuantType::Q8_0 => q8_0_dp4a_shader(),
         QuantType::Q4_K => q4_k_dp4a_shader(),
+        QuantType::Q6_K => q6_k_dp4a_shader(),
         _ => generic_shader_source(quant),
     }
 }

@@ -28,7 +28,10 @@ fn max_weight_chunk(core: &WgpuCore) -> usize {
 /// workgroup 上限约束（通用 kernel 每个 workgroup 一行）。
 fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> usize {
     let groups = core.device.limits().max_compute_workgroups_per_dimension as usize;
-    let rows_per_group = if quant == QuantType::Q8_0 || (quant == QuantType::Q4_K && core.q4k_dp4a) {
+    let rows_per_group = if quant == QuantType::Q8_0
+        || (quant == QuantType::Q4_K && core.q4k_dp4a)
+        || (quant == QuantType::Q6_K && core.q6k_dp4a)
+    {
         DECODE_ROWS_PER_WG as usize
     } else {
         1
@@ -153,7 +156,7 @@ fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
 /// Q4_K 加载期拆两段（均 16 字节对齐、零字节膨胀）：
 /// - qs:    每 256 权重 128 B = 8 个 vec4<u32>
 /// - scale: 每 256 权重  16 B = 4 个 u32（d|dmin<<16 + 12 B scales）
-fn repack_q4_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn repack_q4_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let sbs = cols / 256;
     let src_row_bytes = sbs * 144;
     let mut qs = vec![0u8; rows * sbs * 128];
@@ -169,6 +172,60 @@ fn repack_q4_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
         }
     }
     (qs, scales)
+}
+
+/// Q6_K 加载期展开成 8-bit 值（q ∈ [0,63]，i8 里就是正数），每 super-block：
+///   qs:    64 个 u32 = 256 个 8-bit 权重（每个 u32 装 4 个），零位运算歧义
+///   scale: 5 个 u32（word0 = d_f16，word1..4 = 16 个 i8 scale）
+/// 体积 210 B -> 274 B（+30%，只影响 Q6_K 张量），换来的是和 Q8_0 一样直白的解包。
+pub(super) fn repack_q6_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
+    let sbs = cols / 256;
+    let src_row_bytes = sbs * 210;
+    let mut qs = vec![0u32; rows * sbs * 64];
+    let mut scales = vec![0u32; rows * sbs * 5];
+    for row in 0..rows {
+        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
+        let qs_row = &mut qs[row * sbs * 64..(row + 1) * sbs * 64];
+        let sc_row = &mut scales[row * sbs * 5..(row + 1) * sbs * 5];
+        for sb in 0..sbs {
+            let block = &src_row[sb * 210..(sb + 1) * 210];
+            // GGUF 布局展开：u = q（0..63），按线性权重顺序写进 64 个 u32
+            let mut word = 0u32;
+            let mut shift = 0u32;
+            let mut word_index = 0usize;
+            for lane in 0..256usize {
+                let half = lane / 128;
+                let within = lane % 128;
+                let local = within % 32;
+                let quadrant = within / 32;
+                let ql_idx = half * 64 + if (quadrant & 1) != 0 { local + 32 } else { local };
+                let qh_idx = 128 + half * 32 + local;
+                let ql = block[ql_idx];
+                let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
+                let high = (block[qh_idx] >> (quadrant * 2)) & 0x03;
+                let value = u32::from(low | (high << 4));
+                word |= value << shift;
+                shift += 8;
+                if shift == 32 {
+                    qs_row[sb * 64 + word_index] = word;
+                    word_index += 1;
+                    word = 0;
+                    shift = 0;
+                }
+            }
+
+            let sc_sb = &mut sc_row[sb * 5..(sb + 1) * 5];
+            sc_sb[0] = u32::from(u16::from_le_bytes([block[208], block[209]]));
+            for w in 0..4usize {
+                let at = block[192 + w * 4..192 + w * 4 + 4].try_into().unwrap();
+                sc_sb[1 + w] = u32::from_le_bytes(at);
+            }
+        }
+    }
+    (
+        bytemuck::cast_slice(&qs).to_vec(),
+        bytemuck::cast_slice(&scales).to_vec(),
+    )
 }
 
 fn round_up(value: usize, align: usize) -> usize {
@@ -202,12 +259,16 @@ impl LinearGroup {
         }
 
         let q4k_fast = quant == QuantType::Q4_K && core.q4k_dp4a;
+        let q6k_fast = quant == QuantType::Q6_K && core.q6k_dp4a;
         let (gpu_row_bytes, scales_stride) = if quant == QuantType::Q8_0 {
             let num_pairs = (cols / 32).div_ceil(2);
             (num_pairs * 16 * 4, round_up(num_pairs, 4))
         } else if q4k_fast {
             let sbs = cols / 256;
             (sbs * 128, sbs * 4)
+        } else if q6k_fast {
+            let sbs = cols / 256;
+            (sbs * 256, sbs * 5)
         } else {
             (row_bytes, 0)
         };
@@ -219,14 +280,15 @@ impl LinearGroup {
             .saturating_mul(MAX_SPLIT_K as usize)
             .saturating_mul(4);
         let enable_split_k = allow_split_k
-            && (quant == QuantType::Q8_0 || q4k_fast)
+            && (quant == QuantType::Q8_0 || q4k_fast || q6k_fast)
             && single_chunk
             && base_row_offset == 0
             && rows == out_stride
             && rows.is_multiple_of(4)
             && split_k_bytes <= core.split_k_scratch.size() as usize;
 
-        let activation_len = wgpu_activation::activation_words_for(quant, cols, core.q4k_dp4a);
+        let activation_len =
+            wgpu_activation::activation_words_for(quant, cols, q4k_fast || q6k_fast);
         let activation = storage_buffer(
             &core.device,
             "hy-mt3-activation",
@@ -282,6 +344,8 @@ impl LinearGroup {
                 repack_q8_0(raw, chunk_rows, cols)
             } else if q4k_fast {
                 repack_q4_k(raw, chunk_rows, cols)
+            } else if q6k_fast {
+                repack_q6_k(raw, chunk_rows, cols)
             } else {
                 (raw.to_vec(), Vec::new())
             };
@@ -462,6 +526,10 @@ impl LinearGroup {
             && self.quant == QuantType::Q4_K
             && self.core.gemm_q4k_pipeline.is_some()
             && !no_gemm;
+        let q6k_gemm = tokens > 1
+            && self.quant == QuantType::Q6_K
+            && self.core.gemm_q6k_pipeline.is_some()
+            && !no_gemm;
         let allow_split_k =
             tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
 
@@ -522,7 +590,7 @@ impl LinearGroup {
                     rows,
                     split_k,
                 );
-            } else if q4k_gemm {
+            } else if q4k_gemm || q6k_gemm {
                 let sbs = chunk.params_data.cols / 256;
                 let max_sk = (sbs / 4).clamp(1, MAX_SPLIT_K);
                 let can_split = allow_split_k
@@ -535,14 +603,22 @@ impl LinearGroup {
                 } else {
                     1u32
                 };
+                let pipeline = if q4k_gemm {
+                    self.core
+                        .gemm_q4k_pipeline
+                        .as_ref()
+                        .expect("q4k gemm pipeline")
+                } else {
+                    self.core
+                        .gemm_q6k_pipeline
+                        .as_ref()
+                        .expect("q6k gemm pipeline")
+                };
                 self.dispatch_gemm(
                     pass,
                     chunk,
                     &mut params,
-                    self.core
-                        .gemm_q4k_pipeline
-                        .as_ref()
-                        .expect("q4k gemm pipeline"),
+                    pipeline,
                     GEMM_ROWS,
                     GEMM_TOKENS,
                     tokens,
@@ -564,6 +640,7 @@ impl LinearGroup {
                 );
                 let groups = if chunk.quant == QuantType::Q8_0
                     || (chunk.quant == QuantType::Q4_K && self.core.q4k_dp4a)
+                    || (chunk.quant == QuantType::Q6_K && self.core.q6k_dp4a)
                 {
                     rows.div_ceil(DECODE_ROWS_PER_WG)
                 } else {

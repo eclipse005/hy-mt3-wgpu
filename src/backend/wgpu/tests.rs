@@ -374,6 +374,10 @@ fn linear_matches_cpu_dequantized_reference() {
             "blk.0.ffn_gate.weight",
         ),
         (
+            "D:/Hy-MT3/models/Hy-MT3-1.8B-Q4_K_M.gguf",
+            "blk.0.ffn_down.weight",
+        ),
+        (
             "D:/Hy-MT3/models/Hy-MT3-7B-IQ2.gguf",
             "blk.0.ffn_gate.weight",
         ),
@@ -387,6 +391,7 @@ fn linear_matches_cpu_dequantized_reference() {
             "token_embd.weight" => &model.token_embd,
             "blk.0.attn_q.weight" => &model.layers[0].q,
             "blk.0.ffn_gate.weight" => &model.layers[0].gate,
+            "blk.0.ffn_down.weight" => &model.layers[0].down,
             "blk.2.ffn_down.weight" => &model.layers[2].down,
             _ => unreachable!(),
         };
@@ -1238,6 +1243,26 @@ fn shader_sources_validate() {
             "linear_q8",
             super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0),
         ),
+        (
+            "linear_q4k",
+            super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q4_K),
+        ),
+        (
+            "linear_q6k",
+            super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q6_K),
+        ),
+        (
+            "gemm_q4k",
+            super::super::wgpu_shader::gemm_q4k_shader_source(),
+        ),
+        (
+            "gemm_q6k",
+            super::super::wgpu_shader::gemm_q6k_shader_source(),
+        ),
+        (
+            "activation_q6k",
+            super::super::wgpu_activation::shader_source(crate::gguf::QuantType::Q6_K),
+        ),
         ("gemm", super::super::wgpu_shader::gemm_shader_source()),
         (
             "gemm_wide",
@@ -1394,4 +1419,230 @@ fn attention_multi_tile_matches_cpu() {
         .fold(0.0f32, f32::max);
     println!("attention multi-tile (last={last}) diff={diff:e}");
     assert!(diff < 1e-4, "diff={diff}");
+}
+
+/// K-quant 的多 token GEMM 对拍（Q4_K / Q6_K，含 Split-K 路径）。
+#[test]
+#[ignore = "requires a local GGUF and a wgpu adapter"]
+fn k_quant_gemm_matches_cpu() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q4_K_M.gguf").unwrap();
+    for (name, tensor, tokens) in [
+        ("ffn_gate_q4k", &model.layers[0].gate, 2usize),
+        ("ffn_down_q6k", &model.layers[0].down, 2usize),
+        ("ffn_down_q6k_splitk", &model.layers[0].down, 64usize),
+    ] {
+        let buffer_tokens = tokens.max(32);
+        let rows = tensor.rows();
+        let cols = tensor.cols();
+        let mut flat = Vec::with_capacity(cols * buffer_tokens);
+        for t in 0..buffer_tokens {
+            flat.extend((0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0 + t as f32 * 7.0) / 23.0));
+        }
+        let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, buffer_tokens).unwrap());
+        let input_buffer = f32_buffer(&core, &flat);
+        let output_buffer = storage_buffer(
+            &core.device,
+            "k-gemm-output",
+            rows * buffer_tokens * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let linear = WgpuLinear::new(
+            core.clone(),
+            &model,
+            tensor,
+            &input_buffer,
+            &output_buffer,
+            buffer_tokens,
+        )
+        .unwrap();
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            linear.record(&mut pass, tokens);
+        }
+        core.queue.submit([encoder.finish()]);
+        let actual = read_f32(&core, &output_buffer);
+        let check_tokens: Vec<usize> = if tokens <= 4 {
+            (0..tokens).collect()
+        } else {
+            vec![0, 1, tokens / 2, tokens - 1]
+        };
+        let mut worst = 0.0f32;
+        for &t in &check_tokens {
+            let token_input = &flat[t * cols..(t + 1) * cols];
+            let activation = quantize_activation(token_input, tensor.quant()).unwrap();
+            for row in 0..rows.min(256) {
+                let expected = dot_activated(
+                    tensor.quant(),
+                    model.tensor_row(tensor, row),
+                    token_input,
+                    &activation,
+                )
+                .unwrap();
+                worst = worst.max((actual[t * rows + row] - expected).abs());
+            }
+        }
+        println!(
+            "{name} ({}) {}x{} x{tokens}: max_diff={worst:e}",
+            tensor.quant(),
+            rows,
+            cols
+        );
+        assert!(worst <= 2e-3, "{name}: {worst}");
+    }
+}
+
+/// Q6_K 加载期重排往返验证：把重排后的字节按 kernel 的读法解回去，
+/// 必须和 GGUF 原始 block 的语义逐位一致。
+#[test]
+#[ignore = "requires a local GGUF"]
+fn k_quant_repack_round_trip() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q4_K_M.gguf").unwrap();
+    let tensor = &model.layers[0].down;
+    assert_eq!(format!("{}", tensor.quant()), "Q6_K");
+    let cols = tensor.cols();
+    let sbs = cols / 256;
+    let row_bytes = sbs * 210;
+    let raw = &model.tensor_data(tensor)[..row_bytes];
+    let (qs_bytes, sc_bytes) = super::linear::repack_q6_k(raw, 1, cols);
+    let qs: &[u32] = bytemuck::cast_slice(&qs_bytes);
+    let sc: &[u32] = bytemuck::cast_slice(&sc_bytes);
+    assert_eq!(qs.len(), sbs * 64, "qs 长度");
+    assert_eq!(sc.len(), sbs * 5, "scales 长度");
+
+    let mut worst = 0i32;
+    for sb in 0..sbs {
+        let block = &raw[sb * 210..(sb + 1) * 210];
+        for lane in 0..256usize {
+            let half = lane / 128;
+            let within = lane % 128;
+            let local = within % 32;
+            let quadrant = within / 32;
+            let ql_idx = half * 64 + if (quadrant & 1) != 0 { local + 32 } else { local };
+            let qh_idx = 128 + half * 32 + local;
+            let ql = block[ql_idx];
+            let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
+            let high = (block[qh_idx] >> (quadrant * 2)) & 0x03;
+            let expect = i32::from(low | (high << 4));
+            // kernel 的读法：vec4 = weight[qs_row + sb*16 + lane/16]，byte = lane%4
+            let word = qs[sb * 64 + lane / 4];
+            let got = ((word >> ((lane % 4) * 8)) & 0xff) as i32;
+            worst = worst.max((got - expect).abs());
+        }
+        assert_eq!(
+            sc[sb * 5],
+            u32::from(u16::from_le_bytes([block[208], block[209]])),
+            "d 搬运"
+        );
+        for w in 0..4usize {
+            let at = block[192 + w * 4..192 + w * 4 + 4].try_into().unwrap();
+            assert_eq!(sc[sb * 5 + 1 + w], u32::from_le_bytes(at), "scales 搬运");
+        }
+    }
+    println!("q6k repack round trip: 权重最大偏差={worst}, sb={sbs}");
+    assert_eq!(worst, 0, "重排后的权重语义必须与 GGUF 完全一致");
+}
+
+/// Q4_K/Q6_K 共用的打包 Q8_K 激活布局探针：d、16 个 bsum16、256 个 int8 全部对拍。
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn q8_k_activation_matches_cpu() {
+    use crate::backend::quant::QuantActivation;
+    use crate::gguf::QuantType;
+
+    let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, 1).unwrap());
+    let cols = 2048usize;
+    let tokens = 2usize;
+    let mut flat = Vec::with_capacity(cols * tokens);
+    for t in 0..tokens {
+        flat.extend((0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0 + t as f32 * 7.0) / 23.0));
+    }
+    let input_buffer = f32_buffer(&core, &flat);
+    let blocks = cols / 256;
+    let words = blocks * 76 * tokens;
+    let output_buffer = storage_buffer(
+        &core.device,
+        "q8k-act-output",
+        words * 4,
+        BufferUsages::COPY_SRC,
+    );
+    let params = core.device.create_buffer(&BufferDescriptor {
+        label: Some("q8k-act-params"),
+        size: 8,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    core.queue
+        .write_buffer(&params, 0, bytemuck::cast_slice(&[cols as u32, 256u32]));
+    let bind_group = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("q8k-act-bind"),
+        layout: &core.activation_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: input_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: output_buffer.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = core.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(core.activation_pipelines.get(&QuantType::Q4_K).unwrap());
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(blocks as u32, tokens as u32, 1);
+    }
+    core.queue.submit([encoder.finish()]);
+    let gpu = read_u32(&core, &output_buffer, words);
+
+    for (t, token_input) in flat.chunks_exact(cols).enumerate() {
+        let QuantActivation::Q8_K(cpu) = quantize_activation(token_input, QuantType::Q4_K).unwrap()
+        else {
+            panic!("expected Q8_K activation");
+        };
+        let offset = t * blocks * 76;
+        let mut d_mismatch = 0;
+        let mut bsum_mismatch = 0;
+        let mut q_mismatch = 0;
+        let mut first = None;
+        for (block, cpu_block) in cpu.iter().enumerate() {
+            let d = f32::from_bits(gpu[offset + block * 76]);
+            if (d - cpu_block.d).abs() > 1e-9 {
+                d_mismatch += 1;
+            }
+            for j in 0..8usize {
+                let word = gpu[offset + block * 76 + 4 + j];
+                let lo = (word & 0xffff) as i16 as i32;
+                let hi = ((word >> 16) & 0xffff) as i16 as i32;
+                let expect_lo = cpu_block.bsums[j * 2];
+                let expect_hi = cpu_block.bsums[j * 2 + 1];
+                if lo != expect_lo || hi != expect_hi {
+                    bsum_mismatch += 1;
+                    if first.is_none() {
+                        first = Some((j, lo, expect_lo, hi, expect_hi));
+                    }
+                }
+            }
+            for lane in 0..256usize {
+                let word = gpu[offset + block * 76 + 12 + lane / 4];
+                let q = (((word >> ((lane % 4) * 8)) & 0xff) as u8) as i8;
+                if q != cpu_block.qs[lane] {
+                    q_mismatch += 1;
+                }
+            }
+        }
+        println!(
+            "token {t}: d_mismatch={d_mismatch} bsum_mismatch={bsum_mismatch} q_mismatch={q_mismatch} first={first:?}"
+        );
+        assert_eq!(d_mismatch, 0, "token {t} d");
+        assert_eq!(bsum_mismatch, 0, "token {t} bsum");
+        assert_eq!(q_mismatch, 0, "token {t} q");
+    }
 }

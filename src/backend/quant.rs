@@ -188,9 +188,9 @@ pub(crate) struct Q8_0Block {
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Q8_KBlock {
-    d: f32,
-    qs: [i8; 256],
-    bsums: [i32; 16],
+    pub(crate) d: f32,
+    pub(crate) qs: [i8; 256],
+    pub(crate) bsums: [i32; 16],
 }
 
 pub(crate) fn quantize_activation(input: &[f32], weight: QuantType) -> Result<QuantActivation> {
