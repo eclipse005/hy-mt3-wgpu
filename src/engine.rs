@@ -162,15 +162,22 @@ impl InferenceEngine {
                 self.context_size
             );
         }
+        let chunk = self.backend.chunk_size().max(1);
         let mut logits = Vec::new();
-        for (position, token) in tokens.iter().copied().enumerate() {
-            logits = self.forward_token(token, position)?;
+        let mut position = 0;
+        for block in tokens.chunks(chunk) {
+            logits = self.forward_chunk(block, position)?;
+            position += block.len();
         }
         Ok(logits)
     }
 
     fn forward_token(&mut self, token: u32, position: usize) -> Result<Vec<f32>> {
         catch_wgpu(|| self.backend.forward_token(&self.model, token, position))
+    }
+
+    fn forward_chunk(&mut self, tokens: &[u32], position: usize) -> Result<Vec<f32>> {
+        catch_wgpu(|| self.backend.forward_chunk(&self.model, tokens, position))
     }
 
     fn can_fallback(&self, error: &anyhow::Error) -> bool {
@@ -224,9 +231,12 @@ impl InferenceEngine {
         }
 
         let prompt_start = Instant::now();
+        let chunk = self.backend.chunk_size().max(1);
         let mut logits = Vec::new();
-        for (position, token) in prompt.iter().copied().enumerate() {
-            logits = self.forward_token(token, position)?;
+        let mut position = 0;
+        for block in prompt.chunks(chunk) {
+            logits = self.forward_chunk(block, position)?;
+            position += block.len();
         }
         let prompt_ms = prompt_start.elapsed().as_secs_f64() * 1000.0;
 

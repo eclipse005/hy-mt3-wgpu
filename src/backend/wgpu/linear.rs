@@ -23,6 +23,8 @@ struct LinearParams {
     rows: u32,
     row_offset: u32,
     block_bytes: u32,
+    act_stride: u32,
+    out_stride: u32,
 }
 
 #[repr(C)]
@@ -84,8 +86,9 @@ impl WgpuLinear {
         tensor: &QuantTensor,
         input: &Buffer,
         output: &Buffer,
+        tokens: usize,
     ) -> Result<Self> {
-        Self::new_fused(core, model, &[tensor], input, output)
+        Self::new_fused(core, model, &[tensor], input, output, tokens)
     }
 
     pub(super) fn new_fused(
@@ -94,6 +97,7 @@ impl WgpuLinear {
         tensors: &[&QuantTensor],
         input: &Buffer,
         output: &Buffer,
+        tokens: usize,
     ) -> Result<Self> {
         let first = tensors
             .first()
@@ -123,7 +127,7 @@ impl WgpuLinear {
         let activation = storage_buffer(
             &core.device,
             "hy-mt3-activation",
-            activation_len * 4,
+            activation_len * tokens * 4,
             BufferUsages::COPY_DST,
         );
         let activation_params_data = ActivationParams {
@@ -165,6 +169,7 @@ impl WgpuLinear {
             .expect("activation pipeline")
             .clone();
         let activation_blocks = (cols / quant.block_len()) as u32;
+        let act_stride = activation_len as u32;
         let mut chunks = Vec::new();
         for row_start in (0..rows).step_by(rows_per_chunk) {
             let chunk_rows = rows_per_chunk.min(rows - row_start);
@@ -187,6 +192,8 @@ impl WgpuLinear {
                 rows: chunk_rows as u32,
                 row_offset: row_start as u32,
                 block_bytes: quant.block_bytes() as u32,
+                act_stride,
+                out_stride: rows as u32,
             };
             let params = core.device.create_buffer(&BufferDescriptor {
                 label: Some("hy-mt3-linear-params"),
@@ -241,10 +248,11 @@ impl WgpuLinear {
         })
     }
 
-    pub(super) fn record(&self, pass: &mut ComputePass<'_>) {
+    pub(super) fn record(&self, pass: &mut ComputePass<'_>, tokens: usize) {
+        let tokens = tokens as u32;
         pass.set_pipeline(&self.activation_pipeline);
         pass.set_bind_group(0, &self.activation_bind_group, &[]);
-        pass.dispatch_workgroups(self.activation_blocks, 1, 1);
+        pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
         for chunk in &self.chunks {
             pass.set_pipeline(
                 self.core
@@ -258,7 +266,7 @@ impl WgpuLinear {
             } else {
                 chunk.rows as u32
             };
-            pass.dispatch_workgroups(groups, 1, 1);
+            pass.dispatch_workgroups(groups, tokens, 1);
         }
     }
 }

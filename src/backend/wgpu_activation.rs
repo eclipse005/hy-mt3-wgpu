@@ -45,9 +45,11 @@ fn nearest_int(value: f32) -> i32 {{
 @compute @workgroup_size(64, 1, 1)
 fn quantize_activation(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {{
     let block = group.x;
+    let token = group.y;
     let length = params.block_len;
-    let base = block * length;
-    let packed_base = block * (length + 1u);
+    let blocks = params.cols / length;
+    let base = token * params.cols + block * length;
+    let packed_base = token * blocks * (length + 1u) + block * (length + 1u);
     var amax = 0.0;
     var max_value = 0.0;
     if (QTYPE != 0u && QTYPE != 1u) {{
@@ -120,7 +122,8 @@ fn quantize_activation(
     @builtin(local_invocation_index) lane: u32,
 ) {
     let block = group.x;
-    let base = block * 32u;
+    let token = group.y;
+    let base = token * params.cols + block * 32u;
     let value = bitcast<f32>(input[base + lane]);
     shared_amax[lane] = abs(value);
     workgroupBarrier();
@@ -146,7 +149,7 @@ fn quantize_activation(
     shared_q[lane] = clamp(i32(rounded), -127, 127);
     workgroupBarrier();
 
-    let packed_base = block * 9u;
+    let packed_base = token * (params.cols / 32u) * 9u + block * 9u;
     if (lane == 0u) {
         output[packed_base] = bitcast<u32>(shared_d);
     }

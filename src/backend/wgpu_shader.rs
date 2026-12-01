@@ -30,6 +30,8 @@ struct Params {{
     rows: u32,
     row_offset: u32,
     block_bytes: u32,
+    act_stride: u32,
+    out_stride: u32,
 }};
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -156,11 +158,12 @@ fn dequant(row: u32, block: u32, lane: u32) -> f32 {{
 @compute @workgroup_size(64, 1, 1)
 fn linear(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {{
     let row = group.x;
+    let act = group.y * params.act_stride;
     if (row >= params.rows) {{ return; }}
     var sum = 0.0;
     if (QTYPE == 0u || QTYPE == 1u) {{
         for (var column = lane; column < params.cols; column += 64u) {{
-            sum += dequant(row, column, 0u) * bitcast<f32>(input[column]);
+            sum += dequant(row, column, 0u) * bitcast<f32>(input[act + column]);
         }}
     }} else {{
         let length = block_len();
@@ -168,7 +171,7 @@ fn linear(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
             let block = column / length;
             let within = column % length;
             let packed = block * (length + 1u);
-            let activation = f32(i32(input[packed + 1u + within])) * bitcast<f32>(input[packed]);
+            let activation = f32(i32(input[act + packed + 1u + within])) * bitcast<f32>(input[act + packed]);
             sum += dequant(row, block, within) * activation;
         }}
     }}
@@ -178,7 +181,7 @@ fn linear(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
         if (lane < stride) {{ partial[lane] += partial[lane + stride]; }}
         workgroupBarrier();
     }}
-    if (lane == 0u) {{ output[params.row_offset + row] = bitcast<u32>(partial[lane]); }}
+    if (lane == 0u) {{ output[group.y * params.out_stride + params.row_offset + row] = bitcast<u32>(partial[lane]); }}
 }}
 "#
     );
@@ -192,6 +195,8 @@ struct Params {
     rows: u32,
     row_offset: u32,
     block_bytes: u32,
+    act_stride: u32,
+    out_stride: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -217,6 +222,7 @@ fn linear_q8_dp4a(
     let row_in_wg = lid / LANES_PER_ROW;
     let lane = lid % LANES_PER_ROW;
     let row = group.x * ROWS_PER_WG + row_in_wg;
+    let act_token = group.y * params.act_stride;
     let valid_row = row < params.rows;
 
     // 4 lane 覆盖一个 34 字节 block 的 8 个 qs 字，每 lane 2 个字（8 个权重），
@@ -233,7 +239,7 @@ fn linear_q8_dp4a(
     for (var tile_start = 0u; tile_start < total_blocks; tile_start += TILE_BLOCKS) {
         let tile_blocks = min(TILE_BLOCKS, total_blocks - tile_start);
         let tile_words = tile_blocks * ACT_WORDS_PER_BLOCK;
-        let global_act_base = tile_start * ACT_WORDS_PER_BLOCK;
+        let global_act_base = act_token + tile_start * ACT_WORDS_PER_BLOCK;
 
         for (var i = lid; i < tile_words; i += 256u) {
             x_smem[i] = input[global_act_base + i];
@@ -276,7 +282,7 @@ fn linear_q8_dp4a(
     }
 
     if (valid_row && lane == 0u) {
-        output[params.row_offset + row] = bitcast<u32>(partial[lid]);
+        output[group.y * params.out_stride + params.row_offset + row] = bitcast<u32>(partial[lid]);
     }
 }
 "#

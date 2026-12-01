@@ -22,6 +22,28 @@ pub trait Backend: Send {
         token: u32,
         position: usize,
     ) -> Result<Vec<f32>>;
+
+    /// 一次 forward_chunk 最多接受的 token 数（默认 1，即逐 token）。
+    fn chunk_size(&self) -> usize {
+        1
+    }
+
+    /// 处理连续 tokens，返回最后一个 token 的 logits。
+    fn forward_chunk(
+        &mut self,
+        model: &HunyuanDense,
+        tokens: &[u32],
+        position: usize,
+    ) -> Result<Vec<f32>> {
+        let mut logits = Vec::new();
+        for (index, token) in tokens.iter().enumerate() {
+            logits = self.forward_token(model, *token, position + index)?;
+        }
+        if logits.is_empty() {
+            anyhow::bail!("cannot forward an empty chunk");
+        }
+        Ok(logits)
+    }
 }
 
 pub(crate) use quant::{dequantize_row, dot_activated, quantize_activation};

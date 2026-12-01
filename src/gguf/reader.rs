@@ -291,7 +291,7 @@ impl<'a> Cursor<'a> {
             bail!("GGUF string length {len} exceeds remaining data");
         }
         let bytes = self.take(len as usize)?;
-        Ok(String::from_utf8(bytes.to_vec()).context("GGUF string is not UTF-8")?)
+        String::from_utf8(bytes.to_vec()).context("GGUF string is not UTF-8")
     }
 
     fn value(&mut self) -> Result<Value> {

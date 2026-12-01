@@ -215,10 +215,9 @@ impl Tokenizer {
     }
 
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
-        Ok(self
-            .inner
+        self.inner
             .decode(ids, skip_special_tokens)
-            .map_err(|error| anyhow::anyhow!("detokenize output: {error}"))?)
+            .map_err(|error| anyhow::anyhow!("detokenize output: {error}"))
     }
 
     pub fn token_id(&self, token: &str) -> Option<u32> {

@@ -30,6 +30,21 @@ pub(super) struct OpParams {
 }
 
 impl OpParams {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn full(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32) -> Self {
+        Self {
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn new(a: u32, b: u32, c: u32, d: u32, e: u32) -> Self {
         Self {
             a,
@@ -56,10 +71,10 @@ impl GpuOp {
             .write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
     }
 
-    pub(super) fn record(&self, pass: &mut ComputePass<'_>, workgroups: u32) {
+    pub(super) fn record_xy(&self, pass: &mut ComputePass<'_>, x: u32, y: u32) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
+        pass.dispatch_workgroups(x, y, 1);
     }
 }
 
@@ -95,6 +110,7 @@ impl WgpuCore {
         head_dim: usize,
         head_count: usize,
         rope_theta: f32,
+        chunk: usize,
     ) -> Result<Self> {
         let mut descriptor = InstanceDescriptor::new_without_display_handle();
         descriptor.backends = Backends::all();
@@ -273,7 +289,7 @@ impl WgpuCore {
         let score = storage_buffer(
             &device,
             "hy-mt3-attention-scores",
-            head_count * capacity * 4,
+            chunk * head_count * capacity * 4,
             BufferUsages::COPY_DST,
         );
 
@@ -321,6 +337,7 @@ impl WgpuCore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn op(
         &self,
         entry: &'static str,

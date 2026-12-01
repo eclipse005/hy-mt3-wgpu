@@ -70,7 +70,7 @@ pub(crate) fn dequantize_block(quant: QuantType, bytes: &[u8], out: &mut [f32]) 
                 let scales = &scales[half * 8..(half + 1) * 8];
                 for lane in 0..32 {
                     let sub = lane / 16;
-                    let q1 = ((ql[lane] & 0x0f) | (((qh[lane] >> 0) & 3) << 4)) as i8 - 32;
+                    let q1 = ((ql[lane] & 0x0f) | ((qh[lane] & 3) << 4)) as i8 - 32;
                     let q2 = ((ql[lane + 32] & 0x0f) | (((qh[lane] >> 2) & 3) << 4)) as i8 - 32;
                     let q3 = ((ql[lane] >> 4) | (((qh[lane] >> 4) & 3) << 4)) as i8 - 32;
                     let q4 = ((ql[lane + 32] >> 4) | (((qh[lane] >> 6) & 3) << 4)) as i8 - 32;
@@ -151,7 +151,7 @@ pub(crate) fn dequantize_block(quant: QuantType, bytes: &[u8], out: &mut [f32]) 
 }
 
 pub(crate) fn dequantize_row(quant: QuantType, bytes: &[u8], out: &mut [f32]) -> Result<()> {
-    if out.len() % quant.block_len() != 0
+    if !out.len().is_multiple_of(quant.block_len())
         || bytes.len() != out.len() / quant.block_len() * quant.block_bytes()
     {
         bail!(
@@ -197,11 +197,11 @@ pub(crate) fn quantize_activation(input: &[f32], weight: QuantType) -> Result<Qu
     match weight {
         QuantType::F32 | QuantType::F16 => Ok(QuantActivation::F32),
         QuantType::Q8_0 => {
-            if input.len() % 32 != 0 {
+            if !input.len().is_multiple_of(32) {
                 bail!("Q8_0 activation length must be divisible by 32");
             }
             let mut blocks = Vec::with_capacity(input.len() / 32);
-            for values in input.chunks_exact(32) {
+            for values in input.as_chunks::<32>().0 {
                 let amax = values
                     .iter()
                     .fold(0.0f32, |max, value| max.max(value.abs()));
@@ -219,11 +219,11 @@ pub(crate) fn quantize_activation(input: &[f32], weight: QuantType) -> Result<Qu
             Ok(QuantActivation::Q8_0(blocks))
         }
         QuantType::Q4_K | QuantType::Q6_K | QuantType::IQ2_S | QuantType::IQ3_S => {
-            if input.len() % 256 != 0 {
+            if !input.len().is_multiple_of(256) {
                 bail!("Q8_K activation length must be divisible by 256");
             }
             let mut blocks = Vec::with_capacity(input.len() / 256);
-            for values in input.chunks_exact(256) {
+            for values in input.as_chunks::<256>().0 {
                 let mut amax = 0.0f32;
                 let mut max = 0.0f32;
                 for value in values {
@@ -468,7 +468,7 @@ fn dot_iq3_s(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
 }
 
 pub(crate) fn dot_row(quant: QuantType, bytes: &[u8], x: &[f32]) -> Result<f32> {
-    if x.len() % quant.block_len() != 0
+    if !x.len().is_multiple_of(quant.block_len())
         || bytes.len() != x.len() / quant.block_len() * quant.block_bytes()
     {
         bail!(
