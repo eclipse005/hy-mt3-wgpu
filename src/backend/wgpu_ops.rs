@@ -1,7 +1,6 @@
 pub fn shader_source() -> String {
     format!(
-        "{}\n{}\n{}",
-        super::wgsl_common::HALF_TO_F32,
+        "{}\n{}",
         super::wgsl_common::F32_TO_F16,
         r#"
 // 所有 per-token 张量都是 [tokens][stride] 连续布局，token 索引走 workgroup_id.y。
@@ -24,6 +23,9 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> output1: array<u32>;
 @group(0) @binding(6) var<storage, read> rope_table: array<u32>;
 @group(0) @binding(7) var<storage, read_write> scores: array<f32>;
+
+var<workgroup> q_smem: array<vec2<f32>, 64>;
+var<workgroup> shared_scores: array<f32, 64>;
 var<workgroup> shared_max: array<f32, 64>;
 var<workgroup> shared_sum: array<f32, 256>;
 
@@ -37,12 +39,6 @@ fn f32_weight(index: u32) -> f32 {
 
 fn as_f32(bits: u32) -> f32 {
     return bitcast<f32>(bits);
-}
-
-fn kv_f32(element: u32) -> f32 {
-    let word = input1[element >> 1u];
-    let bits = (word >> ((element & 1u) * 16u)) & 0xffffu;
-    return half_to_f32(bits);
 }
 
 // params: a=dim, b=eps_bits, g=token stride
@@ -163,8 +159,9 @@ fn kv_write(@builtin(global_invocation_id) gid: vec3<u32>) {
     output0[region + packed_offset] = value;
 }
 
-// params: a=head_dim, b=heads, c=kv_heads, d=capacity, e=position0,
-//         f=query token stride, g=score token stride
+// Online-softmax Flash Attention（不写全局 scores、不重算 exp、全硬件 unpack2x16float）。
+// params: a=head_dim (<=128, 偶数), b=heads, c=kv_heads, d=capacity, e=position0,
+//         f=query token stride, g=score token stride (未使用)
 @compute @workgroup_size(64, 1, 1)
 fn attention(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let head = group.x;
@@ -172,51 +169,86 @@ fn attention(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_
     let dim = params.a;
     let heads = params.b;
     if (head >= heads) { return; }
+
     let kv_heads = params.c;
     let group_size = heads / kv_heads;
     let kv_head = head / group_size;
     let last = params.e + token;
-    let stride = params.d * dim;
-    let cache_base = kv_head * stride;
-    let value_base = kv_heads * stride + cache_base;
+    let half_dim = dim / 2u;
+    let stride_words = params.d * half_dim;
+    let k_head_base = kv_head * stride_words;
+    let v_head_base = kv_heads * stride_words + k_head_base;
     let query_base = token * params.f + head * dim;
-    let score_base = (token * heads + head) * params.d;
     let scale = 1.0 / sqrt(f32(dim));
-    var local_max = -3.402823466e38;
-    for (var position = lane; position <= last; position += 64u) {
-        var dot = 0.0;
-        for (var j = 0u; j < dim; j++) {
-            dot += f32_at(query_base + j) * kv_f32(cache_base + position * dim + j);
-        }
-        let score = dot * scale;
-        scores[score_base + position] = score;
-        local_max = max(local_max, score);
+
+    if (lane < half_dim) {
+        q_smem[lane] = vec2<f32>(
+            f32_at(query_base + lane * 2u),
+            f32_at(query_base + lane * 2u + 1u),
+        );
     }
-    shared_max[lane] = local_max;
     workgroupBarrier();
-    for (var stride_reduce = 32u; stride_reduce > 0u; stride_reduce >>= 1u) {
-        if (lane < stride_reduce) { shared_max[lane] = max(shared_max[lane], shared_max[lane + stride_reduce]); }
+
+    var running_max = -3.402823466e38;
+    var running_sum = 0.0;
+    var acc = vec2<f32>(0.0);
+
+    for (var tile_start = 0u; tile_start <= last; tile_start += 64u) {
+        let pos = tile_start + lane;
+        var score = -3.402823466e38;
+        if (pos <= last) {
+            let k_base = k_head_base + pos * half_dim;
+            var dot_val = 0.0;
+            for (var j = 0u; j < half_dim; j++) {
+                let k2 = unpack2x16float(input1[k_base + j]);
+                dot_val += dot(q_smem[j], k2);
+            }
+            score = dot_val * scale;
+        }
+        shared_max[lane] = score;
+        shared_scores[lane] = score;
+        workgroupBarrier();
+
+        for (var stride_reduce = 32u; stride_reduce > 0u; stride_reduce >>= 1u) {
+            if (lane < stride_reduce) {
+                shared_max[lane] = max(shared_max[lane], shared_max[lane + stride_reduce]);
+            }
+            workgroupBarrier();
+        }
+
+        let new_max = max(running_max, shared_max[0]);
+        let rescale = select(0.0, exp(running_max - new_max), running_max > -3.0e38);
+        let p = select(0.0, exp(shared_scores[lane] - new_max), pos <= last);
+        shared_scores[lane] = p;
+        shared_sum[lane] = p;
+        workgroupBarrier();
+
+        for (var stride_reduce = 32u; stride_reduce > 0u; stride_reduce >>= 1u) {
+            if (lane < stride_reduce) {
+                shared_sum[lane] += shared_sum[lane + stride_reduce];
+            }
+            workgroupBarrier();
+        }
+
+        running_sum = running_sum * rescale + shared_sum[0];
+        running_max = new_max;
+        acc = acc * rescale;
+
+        if (lane < half_dim) {
+            let tile_end = min(tile_start + 64u, last + 1u);
+            for (var p_idx = tile_start; p_idx < tile_end; p_idx++) {
+                let w = shared_scores[p_idx - tile_start];
+                let v2 = unpack2x16float(input1[v_head_base + p_idx * half_dim + lane]);
+                acc = fma(vec2<f32>(w), v2, acc);
+            }
+        }
         workgroupBarrier();
     }
-    var local_sum = 0.0;
-    for (var position = lane; position <= last; position += 64u) {
-        local_sum += exp(scores[score_base + position] - shared_max[0]);
-    }
-    shared_sum[lane] = local_sum;
-    workgroupBarrier();
-    for (var stride_reduce = 32u; stride_reduce > 0u; stride_reduce >>= 1u) {
-        if (lane < stride_reduce) { shared_sum[lane] += shared_sum[lane + stride_reduce]; }
-        workgroupBarrier();
-    }
-    let inv_sum = 1.0 / shared_sum[0];
-    let out_base = token * params.f + head * dim;
-    for (var output_lane = lane; output_lane < dim; output_lane += 64u) {
-        var accumulator = 0.0;
-        for (var position = 0u; position <= last; position++) {
-            let weight = exp(scores[score_base + position] - shared_max[0]) * inv_sum;
-            accumulator += weight * kv_f32(value_base + position * dim + output_lane);
-        }
-        output0[out_base + output_lane] = bitcast<u32>(accumulator);
+
+    if (lane < half_dim) {
+        let out2 = acc / running_sum;
+        output0[query_base + lane * 2u] = bitcast<u32>(out2.x);
+        output0[query_base + lane * 2u + 1u] = bitcast<u32>(out2.y);
     }
 }
 

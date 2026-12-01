@@ -1301,3 +1301,92 @@ fn shader_tiles_match_rust() {
     assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
     assert_eq!(wgsl_const(&wide, "GEMM_BT"), super::tiles::GEMM_TOKENS);
 }
+
+/// 覆盖 online softmax 的多 tile 路径（position > 64 会触发 rescale）。
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn attention_multi_tile_matches_cpu() {
+    let dim = 128usize;
+    let heads = 4usize;
+    let kv_heads = 1usize;
+    let capacity = 140usize;
+    let last = 100usize;
+    let core = Arc::new(WgpuCore::new(None, capacity, dim, heads, 10000.0, 1).unwrap());
+    let query: Vec<f32> = (0..heads * dim)
+        .map(|i| ((i * 5 % 13) as f32 - 6.0) / 4.0)
+        .collect();
+    let key: Vec<f32> = (0..kv_heads * capacity * dim)
+        .map(|i| ((i * 11 % 17) as f32 - 8.0) / 6.0)
+        .collect();
+    let value: Vec<f32> = (0..kv_heads * capacity * dim)
+        .map(|i| ((i * 7 % 19) as f32 - 9.0) / 5.0)
+        .collect();
+    // GPU 侧：K 区域后接 V 区域，每两个 f32 打包成一个 u32（与 kv_write 一致）
+    let mut packed: Vec<u32> = Vec::new();
+    for region in [&key, &value] {
+        for pair in region.chunks_exact(2) {
+            packed.push(
+                half::f16::from_f32(pair[0]).to_bits() as u32
+                    | ((half::f16::from_f32(pair[1]).to_bits() as u32) << 16),
+            );
+        }
+    }
+    let rounded = |values: &[f32]| -> Vec<f32> {
+        values
+            .iter()
+            .map(|value| half::f16::from_f32(*value).to_f32())
+            .collect()
+    };
+    let query_buffer = f32_buffer(&core, &query);
+    let kv_buffer = storage_buffer(
+        &core.device,
+        "test-kv-f16-long",
+        packed.len() * 4,
+        BufferUsages::COPY_DST,
+    );
+    core.queue
+        .write_buffer(&kv_buffer, 0, bytemuck::cast_slice(&packed));
+    let output_buffer = storage_buffer(
+        &core.device,
+        "attention-output-long",
+        query.len() * 4,
+        BufferUsages::COPY_SRC,
+    );
+    let op = core.op(
+        "attention",
+        OpParams::new(dim as u32, heads as u32, kv_heads as u32, capacity as u32, last as u32),
+        &query_buffer,
+        &kv_buffer,
+        &core.scratch,
+        &output_buffer,
+        &core.scratch_rw,
+    );
+    let mut encoder = core.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        op.record_xy(&mut pass, heads as u32, 1);
+    }
+    core.queue.submit([encoder.finish()]);
+    let actual = read_f32(&core, &output_buffer);
+    let key_r = rounded(&key);
+    let value_r = rounded(&value);
+    let mut expected = vec![0.0; query.len()];
+    cpu::attention(
+        &query,
+        &key_r,
+        &value_r,
+        heads,
+        kv_heads,
+        dim,
+        capacity * dim,
+        last,
+        &mut expected,
+    );
+    let diff = expected
+        .iter()
+        .zip(&actual)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!("attention multi-tile (last={last}) diff={diff:e}");
+    assert!(diff < 1e-4, "diff={diff}");
+}
