@@ -64,14 +64,6 @@ impl WgpuBackend {
         }
         let cfg = &model.config;
         let chunk = CHUNK.min(capacity).max(1);
-        // 非 Q8_0 走通用 kernel，单 token 成本高一个数量级：一块太大就会撞上
-        // Windows 的 2 秒 TDR（实测 101 token / 17.5 t/s ≈ 5.8 s → 设备丢失）。
-        // 这里按「一块的执行时间要留在 TDR 以内」来收窄，与具体 GPU 无关。
-        let step = if model.layers[0].q.quant() == crate::gguf::QuantType::Q8_0 {
-            chunk
-        } else {
-            chunk.min(16)
-        };
         let core = Arc::new(WgpuCore::new(
             adapter_name,
             capacity,
@@ -80,6 +72,30 @@ impl WgpuBackend {
             cfg.rope_theta,
             chunk,
         )?);
+        // 走通用 kernel 的量化类型，单 token 成本高一个数量级：一块太大就会撞上
+        // Windows 的 2 秒 TDR。判据必须看**模型里最慢的那份张量**——例如
+        // 1.8B-Q4_K_M 的 attention 是 Q8_0（快），但 FFN 的 down 是 Q6_K（慢）。
+        let fast_quant = |quant| match quant {
+            crate::gguf::QuantType::Q8_0 => true,
+            crate::gguf::QuantType::Q4_K => core.q4k_dp4a,
+            _ => false,
+        };
+        let all_fast = fast_quant(model.token_embd.quant())
+            && model
+                .output
+                .as_ref()
+                .map(|tensor| fast_quant(tensor.quant()))
+                .unwrap_or(true)
+            && model.layers.iter().all(|layer| {
+                fast_quant(layer.q.quant())
+                    && fast_quant(layer.k.quant())
+                    && fast_quant(layer.v.quant())
+                    && fast_quant(layer.o.quant())
+                    && fast_quant(layer.gate.quant())
+                    && fast_quant(layer.up.quant())
+                    && fast_quant(layer.down.quant())
+            });
+        let step = if all_fast { chunk } else { chunk.min(16) };
         let hidden_stride = cfg.hidden_size * chunk;
         let hidden = [
             storage_buffer(

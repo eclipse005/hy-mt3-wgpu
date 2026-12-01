@@ -370,6 +370,10 @@ fn linear_matches_cpu_dequantized_reference() {
             "blk.0.attn_q.weight",
         ),
         (
+            "D:/Hy-MT3/models/Hy-MT3-1.8B-Q4_K_M.gguf",
+            "blk.0.ffn_gate.weight",
+        ),
+        (
             "D:/Hy-MT3/models/Hy-MT3-7B-IQ2.gguf",
             "blk.0.ffn_gate.weight",
         ),

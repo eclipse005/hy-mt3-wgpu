@@ -9,8 +9,8 @@ use wgpu::{
 
 use super::device::{storage_buffer, WgpuCore};
 use super::tiles::{
-    DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MAX_SPLIT_K,
-    MIN_PAIRS_PER_SPLIT, MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
+    DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT,
+    MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
 };
 use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
@@ -25,10 +25,10 @@ fn max_weight_chunk(core: &WgpuCore) -> usize {
 }
 
 /// 每个 buffer 最多容纳多少行：既受 buffer 字节上限，也受单维 dispatch 的
-/// workgroup 上限约束（generic kernel 每个 workgroup 一行）。
+/// workgroup 上限约束（通用 kernel 每个 workgroup 一行）。
 fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> usize {
     let groups = core.device.limits().max_compute_workgroups_per_dimension as usize;
-    let rows_per_group = if quant == QuantType::Q8_0 {
+    let rows_per_group = if quant == QuantType::Q8_0 || (quant == QuantType::Q4_K && core.q4k_dp4a) {
         DECODE_ROWS_PER_WG as usize
     } else {
         1
@@ -90,7 +90,8 @@ struct SplitKReduce {
     bind_group: BindGroup,
 }
 
-pub(super) struct WgpuLinear {
+/// 一组量化类型相同的张量（fused QKV 里混量化时会拆成多组）。
+struct LinearGroup {
     core: Arc<WgpuCore>,
     quant: QuantType,
     chunks: Vec<GpuChunk>,
@@ -100,6 +101,10 @@ pub(super) struct WgpuLinear {
     activation_blocks: u32,
 }
 
+pub(super) struct WgpuLinear {
+    groups: Vec<LinearGroup>,
+}
+
 /// Q8_0 权重在加载期重排成「每行三段、每段 4 字（16 字节）对齐」：
 ///
 /// ```text
@@ -107,8 +112,6 @@ pub(super) struct WgpuLinear {
 ///                [pair 0..num_pairs) 的 block 2p+1 (8 字)
 /// 行 r 的 scale：[pair 0..num_pairs) 的 d0|d1<<16,  补齐到 4 的倍数
 /// ```
-///
-/// 这样 kernel 用 `vec4<u32>` 一次 load 取回 16 个权重，而不是 4 次标量 load。
 fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let blocks = cols / 32;
     let num_pairs = blocks.div_ceil(2);
@@ -147,67 +150,83 @@ fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
+/// Q4_K 加载期拆两段（均 16 字节对齐、零字节膨胀）：
+/// - qs:    每 256 权重 128 B = 8 个 vec4<u32>
+/// - scale: 每 256 权重  16 B = 4 个 u32（d|dmin<<16 + 12 B scales）
+fn repack_q4_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
+    let sbs = cols / 256;
+    let src_row_bytes = sbs * 144;
+    let mut qs = vec![0u8; rows * sbs * 128];
+    let mut scales = vec![0u8; rows * sbs * 16];
+    for row in 0..rows {
+        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
+        let qs_row = &mut qs[row * sbs * 128..(row + 1) * sbs * 128];
+        let sc_row = &mut scales[row * sbs * 16..(row + 1) * sbs * 16];
+        for sb in 0..sbs {
+            let block = &src_row[sb * 144..(sb + 1) * 144];
+            sc_row[sb * 16..(sb + 1) * 16].copy_from_slice(&block[0..16]);
+            qs_row[sb * 128..(sb + 1) * 128].copy_from_slice(&block[16..144]);
+        }
+    }
+    (qs, scales)
+}
+
 fn round_up(value: usize, align: usize) -> usize {
     value.div_ceil(align) * align
 }
 
-impl WgpuLinear {
-    pub(super) fn new(
-        core: Arc<WgpuCore>,
-        model: &HunyuanDense,
-        tensor: &QuantTensor,
-        input: &Buffer,
-        output: &Buffer,
-        tokens: usize,
-    ) -> Result<Self> {
-        Self::new_fused(core, model, &[tensor], input, output, tokens)
-    }
-
-    pub(super) fn new_fused(
+impl LinearGroup {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
         core: Arc<WgpuCore>,
         model: &HunyuanDense,
         tensors: &[&QuantTensor],
         input: &Buffer,
         output: &Buffer,
         tokens: usize,
+        out_stride: usize,
+        base_row_offset: usize,
+        allow_split_k: bool,
     ) -> Result<Self> {
         let first = tensors
             .first()
-            .context("fused linear requires at least one tensor")?;
+            .context("linear group requires at least one tensor")?;
         let cols = first.cols();
         let quant = first.quant();
         let row_bytes = first.info.byte_len / first.rows();
         let mut rows = 0usize;
         let mut data = Vec::new();
         for tensor in tensors {
-            if tensor.cols() != cols
-                || tensor.quant() != quant
-                || tensor.info.byte_len / tensor.rows() != row_bytes
-            {
-                anyhow::bail!("fused linear tensors must share shape and quantization");
-            }
             rows += tensor.rows();
             data.extend_from_slice(model.tensor_data(tensor));
         }
-        let num_pairs = (cols / 32).div_ceil(2);
-        let scales_stride = round_up(num_pairs, 4);
-        let gpu_row_bytes = if quant == QuantType::Q8_0 {
-            num_pairs * 16 * 4
+
+        let q4k_fast = quant == QuantType::Q4_K && core.q4k_dp4a;
+        let (gpu_row_bytes, scales_stride) = if quant == QuantType::Q8_0 {
+            let num_pairs = (cols / 32).div_ceil(2);
+            (num_pairs * 16 * 4, round_up(num_pairs, 4))
+        } else if q4k_fast {
+            let sbs = cols / 256;
+            (sbs * 128, sbs * 4)
         } else {
-            row_bytes
+            (row_bytes, 0)
         };
+
         let rows_per_chunk = max_rows_per_chunk(&core, quant, gpu_row_bytes).min(rows);
         let single_chunk = rows_per_chunk >= rows;
         let split_k_bytes = rows
             .saturating_mul(tokens)
             .saturating_mul(MAX_SPLIT_K as usize)
             .saturating_mul(4);
-        let enable_split_k = quant == QuantType::Q8_0
+        let enable_split_k = allow_split_k
+            && (quant == QuantType::Q8_0 || q4k_fast)
             && single_chunk
+            && base_row_offset == 0
+            && rows == out_stride
             && rows.is_multiple_of(4)
             && split_k_bytes <= core.split_k_scratch.size() as usize;
 
-        let activation_len = wgpu_activation::activation_words(quant, cols);
+        let activation_len = wgpu_activation::activation_words_for(quant, cols, core.q4k_dp4a);
         let activation = storage_buffer(
             &core.device,
             "hy-mt3-activation",
@@ -254,12 +273,15 @@ impl WgpuLinear {
             .clone();
         let activation_blocks = (cols / quant.block_len()) as u32;
         let act_stride = activation_len as u32;
+
         let mut chunks = Vec::new();
         for row_start in (0..rows).step_by(rows_per_chunk) {
             let chunk_rows = rows_per_chunk.min(rows - row_start);
             let raw = &data[row_start * row_bytes..(row_start + chunk_rows) * row_bytes];
             let (mut bytes, scale_bytes) = if quant == QuantType::Q8_0 {
                 repack_q8_0(raw, chunk_rows, cols)
+            } else if q4k_fast {
+                repack_q4_k(raw, chunk_rows, cols)
             } else {
                 (raw.to_vec(), Vec::new())
             };
@@ -271,7 +293,9 @@ impl WgpuLinear {
                 BufferUsages::COPY_DST,
             );
             core.queue.write_buffer(&weight, 0, &bytes);
-            let weight_scale = if quant == QuantType::Q8_0 {
+            let weight_scale = if scale_bytes.is_empty() {
+                core.dummy_u32.clone()
+            } else {
                 let mut scales = scale_bytes;
                 scales.resize(round_up(scales.len(), 16).max(16), 0);
                 let buffer = storage_buffer(
@@ -282,16 +306,14 @@ impl WgpuLinear {
                 );
                 core.queue.write_buffer(&buffer, 0, &scales);
                 buffer
-            } else {
-                core.dummy_u32.clone()
             };
             let params_data = LinearParams {
                 cols: cols as u32,
                 rows: chunk_rows as u32,
-                row_offset: row_start as u32,
+                row_offset: (base_row_offset + row_start) as u32,
                 block_bytes: quant.block_bytes() as u32,
                 act_stride,
-                out_stride: rows as u32,
+                out_stride: out_stride as u32,
                 tokens: tokens as u32,
                 scales_stride: scales_stride as u32,
                 split_k: 1,
@@ -428,113 +450,254 @@ impl WgpuLinear {
         })
     }
 
-    pub(super) fn record(&self, pass: &mut ComputePass<'_>, tokens: usize) {
-        let tokens = tokens as u32;
+    fn record(&self, pass: &mut ComputePass<'_>, tokens: u32) {
         pass.set_pipeline(&self.activation_pipeline);
         pass.set_bind_group(0, &self.activation_bind_group, &[]);
         pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
 
-        let gemm = tokens > 1
-            && self.quant == QuantType::Q8_0
-            && self.core.gemm_pipeline.is_some()
-            && std::env::var_os("HY_NO_GEMM").is_none();
-        // token 太少时切 K 会让 reduce 与缩短的复用吃掉并行度收益（实测 31 token 负收益）。
+        let no_gemm = std::env::var_os("HY_NO_GEMM").is_some();
+        let q8_gemm =
+            tokens > 1 && self.quant == QuantType::Q8_0 && self.core.gemm_pipeline.is_some() && !no_gemm;
+        let q4k_gemm = tokens > 1
+            && self.quant == QuantType::Q4_K
+            && self.core.gemm_q4k_pipeline.is_some()
+            && !no_gemm;
         let allow_split_k =
             tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
 
         for chunk in &self.chunks {
             let rows = chunk.rows as u32;
-            let pairs = (chunk.params_data.cols / 32).div_ceil(2);
-            let max_sk = (pairs / MIN_PAIRS_PER_SPLIT).clamp(1, MAX_SPLIT_K);
-            let can_split = allow_split_k
-                && chunk.split_bind_group.is_some()
-                && self.split_reduce.is_some()
-                && max_sk > 1;
-            let use_wide = self.core.gemm_wide_pipeline.is_some();
-            let wide_base = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_TOKENS);
-            let narrow_base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_TOKENS);
-
-            let picked = if gemm {
-                if use_wide && wide_base >= TARGET_SPLIT_K_WGS {
-                    Some((&self.core.gemm_wide_pipeline, GEMM_WIDE_ROWS, GEMM_TOKENS, 1u32))
-                } else if use_wide && can_split && wide_base * max_sk >= MIN_WORKGROUPS {
-                    let sk = TARGET_SPLIT_K_WGS.div_ceil(wide_base).clamp(1, max_sk);
-                    Some((&self.core.gemm_wide_pipeline, GEMM_WIDE_ROWS, GEMM_TOKENS, sk))
-                } else if use_wide && wide_base >= MIN_WORKGROUPS {
-                    Some((&self.core.gemm_wide_pipeline, GEMM_WIDE_ROWS, GEMM_TOKENS, 1u32))
-                } else if can_split {
-                    let sk = TARGET_SPLIT_K_WGS.div_ceil(narrow_base).clamp(1, max_sk);
-                    Some((&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS, sk))
-                } else {
-                    Some((&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS, 1u32))
-                }
-            } else {
-                None
-            };
-
             let mut params = chunk.params_data;
             params.tokens = tokens;
-            match picked {
-                Some((pipeline, row_tile, token_tile, split_k)) => {
-                    let plane = if split_k > 1 { tokens * rows } else { 0 };
-                    params.split_k = split_k;
-                    params.split_plane = plane;
-                    self.core
-                        .queue
-                        .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
-                    if split_k > 1 {
-                        pass.set_bind_group(
-                            0,
-                            chunk.split_bind_group.as_ref().expect("split bind group"),
-                            &[],
-                        );
+
+            if q8_gemm {
+                let pairs = (chunk.params_data.cols / 32).div_ceil(2);
+                let max_sk = (pairs / MIN_PAIRS_PER_SPLIT).clamp(1, MAX_SPLIT_K);
+                let can_split = allow_split_k
+                    && chunk.split_bind_group.is_some()
+                    && self.split_reduce.is_some()
+                    && max_sk > 1;
+                let use_wide = self.core.gemm_wide_pipeline.is_some();
+                let wide_base = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_TOKENS);
+                let narrow_base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_TOKENS);
+
+                let (pipeline, row_tile, token_tile, split_k) =
+                    if use_wide && wide_base >= TARGET_SPLIT_K_WGS {
+                        (
+                            &self.core.gemm_wide_pipeline,
+                            GEMM_WIDE_ROWS,
+                            GEMM_TOKENS,
+                            1u32,
+                        )
+                    } else if use_wide && can_split && wide_base * max_sk >= MIN_WORKGROUPS {
+                        let sk = TARGET_SPLIT_K_WGS.div_ceil(wide_base).clamp(1, max_sk);
+                        (
+                            &self.core.gemm_wide_pipeline,
+                            GEMM_WIDE_ROWS,
+                            GEMM_TOKENS,
+                            sk,
+                        )
+                    } else if use_wide && wide_base >= MIN_WORKGROUPS {
+                        (
+                            &self.core.gemm_wide_pipeline,
+                            GEMM_WIDE_ROWS,
+                            GEMM_TOKENS,
+                            1u32,
+                        )
+                    } else if can_split {
+                        let sk = TARGET_SPLIT_K_WGS.div_ceil(narrow_base).clamp(1, max_sk);
+                        (&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS, sk)
                     } else {
-                        pass.set_bind_group(0, &chunk.bind_group, &[]);
-                    }
-                    pass.set_pipeline(pipeline.as_ref().expect("gemm pipeline"));
-                    pass.dispatch_workgroups(
-                        tokens.div_ceil(token_tile),
-                        rows.div_ceil(row_tile),
-                        split_k,
-                    );
-                    if split_k > 1 {
-                        let reduce = self.split_reduce.as_ref().expect("split reduce");
-                        let total_vec4 = (tokens * rows) / 4;
-                        let rparams = ReduceParams {
-                            total_vec4,
-                            split_k,
-                            split_plane_vec4: total_vec4,
-                            pad: 0,
-                        };
-                        self.core
-                            .queue
-                            .write_buffer(&reduce.params, 0, bytemuck::bytes_of(&rparams));
-                        pass.set_pipeline(&self.core.reduce_pipeline);
-                        pass.set_bind_group(0, &reduce.bind_group, &[]);
-                        pass.dispatch_workgroups(total_vec4.div_ceil(256), 1, 1);
-                    }
-                }
-                None => {
-                    params.split_k = 1;
-                    params.split_plane = 0;
-                    self.core
-                        .queue
-                        .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
-                    pass.set_bind_group(0, &chunk.bind_group, &[]);
-                    pass.set_pipeline(
-                        self.core
-                            .linear_pipelines
-                            .get(&chunk.quant)
-                            .expect("linear pipeline"),
-                    );
-                    let groups = if chunk.quant == QuantType::Q8_0 {
-                        rows.div_ceil(DECODE_ROWS_PER_WG)
-                    } else {
-                        rows
+                        (&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS, 1u32)
                     };
-                    pass.dispatch_workgroups(groups, tokens, 1);
-                }
+
+                self.dispatch_gemm(
+                    pass,
+                    chunk,
+                    &mut params,
+                    pipeline.as_ref().expect("q8 gemm pipeline"),
+                    row_tile,
+                    token_tile,
+                    tokens,
+                    rows,
+                    split_k,
+                );
+            } else if q4k_gemm {
+                let sbs = chunk.params_data.cols / 256;
+                let max_sk = (sbs / 4).clamp(1, MAX_SPLIT_K);
+                let can_split = allow_split_k
+                    && chunk.split_bind_group.is_some()
+                    && self.split_reduce.is_some()
+                    && max_sk > 1;
+                let base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_TOKENS);
+                let split_k = if can_split && base < TARGET_SPLIT_K_WGS {
+                    TARGET_SPLIT_K_WGS.div_ceil(base).clamp(1, max_sk)
+                } else {
+                    1u32
+                };
+                self.dispatch_gemm(
+                    pass,
+                    chunk,
+                    &mut params,
+                    self.core
+                        .gemm_q4k_pipeline
+                        .as_ref()
+                        .expect("q4k gemm pipeline"),
+                    GEMM_ROWS,
+                    GEMM_TOKENS,
+                    tokens,
+                    rows,
+                    split_k,
+                );
+            } else {
+                params.split_k = 1;
+                params.split_plane = 0;
+                self.core
+                    .queue
+                    .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
+                pass.set_bind_group(0, &chunk.bind_group, &[]);
+                pass.set_pipeline(
+                    self.core
+                        .linear_pipelines
+                        .get(&chunk.quant)
+                        .expect("linear pipeline"),
+                );
+                let groups = if chunk.quant == QuantType::Q8_0
+                    || (chunk.quant == QuantType::Q4_K && self.core.q4k_dp4a)
+                {
+                    rows.div_ceil(DECODE_ROWS_PER_WG)
+                } else {
+                    rows
+                };
+                pass.dispatch_workgroups(groups, tokens, 1);
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_gemm(
+        &self,
+        pass: &mut ComputePass<'_>,
+        chunk: &GpuChunk,
+        params: &mut LinearParams,
+        pipeline: &ComputePipeline,
+        row_tile: u32,
+        token_tile: u32,
+        tokens: u32,
+        rows: u32,
+        split_k: u32,
+    ) {
+        let plane = if split_k > 1 { tokens * rows } else { 0 };
+        params.split_k = split_k;
+        params.split_plane = plane;
+        self.core
+            .queue
+            .write_buffer(&chunk.params, 0, bytemuck::bytes_of(params));
+        if split_k > 1 {
+            pass.set_bind_group(
+                0,
+                chunk.split_bind_group.as_ref().expect("split bind group"),
+                &[],
+            );
+        } else {
+            pass.set_bind_group(0, &chunk.bind_group, &[]);
+        }
+        pass.set_pipeline(pipeline);
+        pass.dispatch_workgroups(
+            tokens.div_ceil(token_tile),
+            rows.div_ceil(row_tile),
+            split_k,
+        );
+        if split_k > 1 {
+            let reduce = self.split_reduce.as_ref().expect("split reduce");
+            let total_vec4 = (tokens * rows) / 4;
+            let rparams = ReduceParams {
+                total_vec4,
+                split_k,
+                split_plane_vec4: total_vec4,
+                pad: 0,
+            };
+            self.core
+                .queue
+                .write_buffer(&reduce.params, 0, bytemuck::bytes_of(&rparams));
+            pass.set_pipeline(&self.core.reduce_pipeline);
+            pass.set_bind_group(0, &reduce.bind_group, &[]);
+            pass.dispatch_workgroups(total_vec4.div_ceil(256), 1, 1);
+        }
+    }
+}
+
+impl WgpuLinear {
+    pub(super) fn new(
+        core: Arc<WgpuCore>,
+        model: &HunyuanDense,
+        tensor: &QuantTensor,
+        input: &Buffer,
+        output: &Buffer,
+        tokens: usize,
+    ) -> Result<Self> {
+        Self::new_fused(core, model, &[tensor], input, output, tokens)
+    }
+
+    pub(super) fn new_fused(
+        core: Arc<WgpuCore>,
+        model: &HunyuanDense,
+        tensors: &[&QuantTensor],
+        input: &Buffer,
+        output: &Buffer,
+        tokens: usize,
+    ) -> Result<Self> {
+        let first = tensors
+            .first()
+            .context("fused linear requires at least one tensor")?;
+        let cols = first.cols();
+        let mut total_rows = 0usize;
+        for tensor in tensors {
+            if tensor.cols() != cols {
+                anyhow::bail!("fused linear tensors must share column count");
+            }
+            total_rows += tensor.rows();
+        }
+
+        // 连续相同量化类型归为一个 group：全 Q8_0 仍是单 group（零开销），
+        // 混合量化（如 7B-IQ2 的 q/k/v）自动拆成多组，各写自己的 row_offset。
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        while start < tensors.len() {
+            let quant = tensors[start].quant();
+            let mut end = start + 1;
+            while end < tensors.len() && tensors[end].quant() == quant {
+                end += 1;
+            }
+            spans.push((start, end));
+            start = end;
+        }
+        let allow_split_k = spans.len() == 1;
+        let mut groups = Vec::with_capacity(spans.len());
+        let mut row_offset = 0usize;
+        for (s, e) in spans {
+            let slice = &tensors[s..e];
+            let group_rows: usize = slice.iter().map(|tensor| tensor.rows()).sum();
+            groups.push(LinearGroup::new(
+                core.clone(),
+                model,
+                slice,
+                input,
+                output,
+                tokens,
+                total_rows,
+                row_offset,
+                allow_split_k,
+            )?);
+            row_offset += group_rows;
+        }
+        Ok(Self { groups })
+    }
+
+    pub(super) fn record(&self, pass: &mut ComputePass<'_>, tokens: usize) {
+        let tokens = tokens as u32;
+        for group in &self.groups {
+            group.record(pass, tokens);
         }
     }
 }

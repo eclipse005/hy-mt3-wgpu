@@ -1,10 +1,12 @@
+use std::fmt::Write;
+
 use crate::gguf::QuantType;
 
 pub fn entry_point(quant: QuantType) -> &'static str {
-    if quant == QuantType::Q8_0 {
-        "linear_q8_dp4a"
-    } else {
-        "linear"
+    match quant {
+        QuantType::Q8_0 => "linear_q8_dp4a",
+        QuantType::Q4_K => "linear_q4k_dp4a",
+        _ => "linear",
     }
 }
 
@@ -498,6 +500,268 @@ pub fn gemm_wide_shader_source() -> String {
     format!("{Q8_COMMON}\n{Q8_GEMM_WIDE}")
 }
 
+// Q4_K decode: 8 行/WG、1 warp/行、8 lane 合并读 1 个 128B super-block（4 super-blocks/iter）。
+const Q4K_DECODE: &str = r#"
+    const ROWS_PER_WG: u32 = 8u;
+    const LANES_PER_ROW: u32 = 32u;
+    const Q4K_ACT_VEC4: u32 = 19u;
+    const TILE_SB: u32 = 8u;
+    var<workgroup> x_smem: array<vec4<u32>, 152>;
+
+    @compute @workgroup_size(256, 1, 1)
+    fn linear_q4k_dp4a(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_in_wg = lid / LANES_PER_ROW;
+        let lane = lid % LANES_PER_ROW;
+        let row = group.x * ROWS_PER_WG + row_in_wg;
+        let valid = row < params.rows;
+        let total_sbs = params.cols / 256u;
+        let sb_slot = lane >> 3u;
+        let v4_slot = lane & 7u;
+        let gp = v4_slot >> 1u;
+        let half_in_gp = v4_slot & 1u;
+        let sub_lo = gp * 2u;
+        let sub_hi = sub_lo + 1u;
+
+        let qs_row = row * (total_sbs * 8u);
+        let sc_row = row * params.scales_stride;
+        let act_base = group.y * (params.act_stride / 4u);
+        let mask_lo = vec4<u32>(0x0f0f0f0fu);
+        let shift4 = vec4<u32>(4u);
+
+        var acc = 0.0;
+        for (var tile_start = 0u; tile_start < total_sbs; tile_start += TILE_SB) {
+            let tile_sbs = min(TILE_SB, total_sbs - tile_start);
+            let tile_vec4 = tile_sbs * Q4K_ACT_VEC4;
+            let src = act_base + tile_start * Q4K_ACT_VEC4;
+            for (var i = lid; i < tile_vec4; i += 256u) {
+                x_smem[i] = input[src + i];
+            }
+            workgroupBarrier();
+            if (valid) {
+                for (var local_sb = sb_slot; local_sb < tile_sbs; local_sb += 4u) {
+                    let sb = tile_start + local_sb;
+                    let sc_base = sc_row + sb * 4u;
+                    let dm = unpack2x16float(weight_scale[sc_base]);
+                    let s0 = weight_scale[sc_base + 1u];
+                    let s1 = weight_scale[sc_base + 2u];
+                    let s2 = weight_scale[sc_base + 3u];
+                    let sc_lo_w = s0 & 0x3f3f3f3fu;
+                    let m_lo_w = s1 & 0x3f3f3f3fu;
+                    let sc_hi_w = (s2 & 0x0f0f0f0fu) | ((s0 >> 2u) & 0x30303030u);
+                    let m_hi_w = ((s2 >> 4u) & 0x0f0f0f0fu) | ((s1 >> 2u) & 0x30303030u);
+
+                    let sc_w = select(sc_lo_w, sc_hi_w, gp >= 2u);
+                    let m_w = select(m_lo_w, m_hi_w, gp >= 2u);
+                    let sh = (gp & 1u) * 16u;
+                    let sc0 = i32((sc_w >> sh) & 0xffu);
+                    let sc1 = i32((sc_w >> (sh + 8u)) & 0xffu);
+
+                    let w = weight[qs_row + sb * 8u + v4_slot];
+                    let w_lo = w & mask_lo;
+                    let w_hi = (w >> shift4) & mask_lo;
+
+                    let ab = local_sb * Q4K_ACT_VEC4;
+                    let d_x = bitcast<f32>(x_smem[ab].x);
+                    let x_lo = x_smem[ab + 3u + sub_lo * 2u + half_in_gp];
+                    let x_hi = x_smem[ab + 3u + sub_hi * 2u + half_in_gp];
+
+                    let d_term = f32(dot4(w_lo, x_lo) * sc0 + dot4(w_hi, x_hi) * sc1) * (dm.x * d_x);
+                    acc += d_term;
+                    if (half_in_gp == 0u) {
+                        let m0 = i32((m_w >> sh) & 0xffu);
+                        let m1 = i32((m_w >> (sh + 8u)) & 0xffu);
+                        let bvec = x_smem[ab + 1u + (gp >> 1u)];
+                        let bsum0 = bitcast<i32>(select(bvec.x, bvec.z, (gp & 1u) != 0u));
+                        let bsum1 = bitcast<i32>(select(bvec.y, bvec.w, (gp & 1u) != 0u));
+                        acc -= f32(bsum0 * m0 + bsum1 * m1) * (dm.y * d_x);
+                    }
+                }
+            }
+            workgroupBarrier();
+        }
+
+        partial[lid] = acc;
+        workgroupBarrier();
+        for (var stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { partial[lid] += partial[lid + stride]; }
+            workgroupBarrier();
+        }
+        if (valid && lane == 0u) {
+            output[group.y * params.out_stride + params.row_offset + row] = bitcast<u32>(partial[lid]);
+        }
+    }"#;
+
+fn q4_k_dp4a_shader() -> String {
+    format!("{Q8_COMMON}
+{Q4K_DECODE}")
+}
+
+/// Q4_K prefill GEMM：4 行 × 4 token（BM=64, BT=32, WG=128），支持 Split-K。
+pub fn gemm_q4k_shader_source() -> String {
+    let mut s = String::with_capacity(6144);
+    s.push_str(Q8_COMMON);
+    s.push_str(
+        r#"
+    const GEMM_BM: u32 = 64u;
+    const GEMM_BT: u32 = 32u;
+    const Q4K_ACT_VEC4: u32 = 19u;
+
+    @compute @workgroup_size(16, 8, 1)
+    fn linear_q4k_gemm(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_slot = lid / 8u;
+        let token_slot = lid % 8u;
+        let row0 = group.y * GEMM_BM + row_slot * 4u;
+        let token0 = group.x * GEMM_BT + token_slot * 4u;
+        if (row0 >= params.rows || token0 >= params.tokens) { return; }
+
+        let total_sbs = params.cols / 256u;
+        let split_k = max(params.split_k, 1u);
+        let split_id = group.z;
+        let sbs_per_split = (total_sbs + split_k - 1u) / split_k;
+        let sb_start = split_id * sbs_per_split;
+        let sb_end = min(sb_start + sbs_per_split, total_sbs);
+
+        let last_row = params.rows - 1u;
+        let last_token = params.tokens - 1u;
+        let act_vec4_stride = params.act_stride / 4u;
+        let at0 = min(token0 + 0u, last_token) * act_vec4_stride;
+        let at1 = min(token0 + 1u, last_token) * act_vec4_stride;
+        let at2 = min(token0 + 2u, last_token) * act_vec4_stride;
+        let at3 = min(token0 + 3u, last_token) * act_vec4_stride;
+
+        let r0 = min(row0 + 0u, last_row);
+        let r1 = min(row0 + 1u, last_row);
+        let r2 = min(row0 + 2u, last_row);
+        let r3 = min(row0 + 3u, last_row);
+        let w_row_stride = total_sbs * 8u;
+        let ss = params.scales_stride;
+        let mask_lo = vec4<u32>(0x0f0f0f0fu);
+        let shift4 = vec4<u32>(4u);
+
+        var acc0 = vec4<f32>(0.0);
+        var acc1 = vec4<f32>(0.0);
+        var acc2 = vec4<f32>(0.0);
+        var acc3 = vec4<f32>(0.0);
+
+        for (var sb = sb_start; sb < sb_end; sb++) {
+            let ab = sb * Q4K_ACT_VEC4;
+            let dx = vec4<f32>(
+                bitcast<f32>(input[at0 + ab].x),
+                bitcast<f32>(input[at1 + ab].x),
+                bitcast<f32>(input[at2 + ab].x),
+                bitcast<f32>(input[at3 + ab].x),
+            );
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "            let scb{r} = r{r} * ss + sb * 4u;
+            let dm{r} = unpack2x16float(weight_scale[scb{r}]);
+            let s0_{r} = weight_scale[scb{r} + 1u]; let s1_{r} = weight_scale[scb{r} + 2u]; let s2_{r} = weight_scale[scb{r} + 3u];
+            let scl{r} = s0_{r} & 0x3f3f3f3fu; let ml{r} = s1_{r} & 0x3f3f3f3fu;
+            let sch{r} = (s2_{r} & 0x0f0f0f0fu) | ((s0_{r} >> 2u) & 0x30303030u);
+            let mh{r} = ((s2_{r} >> 4u) & 0x0f0f0f0fu) | ((s1_{r} >> 2u) & 0x30303030u);
+            let wb{r} = r{r} * w_row_stride + sb * 8u;"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+            for (var gp = 0u; gp < 4u; gp++) {
+                let sub_lo = gp * 2u;
+                let sub_hi = sub_lo + 1u;
+                let sh = (gp & 1u) * 16u;
+                let b_idx = ab + 1u + (gp >> 1u);
+                let bv0 = input[at0 + b_idx]; let bv1 = input[at1 + b_idx];
+                let bv2 = input[at2 + b_idx]; let bv3 = input[at3 + b_idx];
+                let odd_gp = (gp & 1u) != 0u;
+                let bs0 = vec4<f32>(
+                    f32(bitcast<i32>(select(bv0.x, bv0.z, odd_gp))),
+                    f32(bitcast<i32>(select(bv1.x, bv1.z, odd_gp))),
+                    f32(bitcast<i32>(select(bv2.x, bv2.z, odd_gp))),
+                    f32(bitcast<i32>(select(bv3.x, bv3.z, odd_gp))),
+                );
+                let bs1 = vec4<f32>(
+                    f32(bitcast<i32>(select(bv0.y, bv0.w, odd_gp))),
+                    f32(bitcast<i32>(select(bv1.y, bv1.w, odd_gp))),
+                    f32(bitcast<i32>(select(bv2.y, bv2.w, odd_gp))),
+                    f32(bitcast<i32>(select(bv3.y, bv3.w, odd_gp))),
+                );
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "                let scw{r} = select(scl{r}, sch{r}, gp >= 2u);
+                let mw{r} = select(ml{r}, mh{r}, gp >= 2u);
+                let sc0_{r} = i32((scw{r} >> sh) & 0xffu); let sc1_{r} = i32((scw{r} >> (sh + 8u)) & 0xffu);
+                let m0_{r} = f32((mw{r} >> sh) & 0xffu); let m1_{r} = f32((mw{r} >> (sh + 8u)) & 0xffu);
+                acc{r} -= (bs0 * m0_{r} + bs1 * m1_{r}) * (dm{r}.y * dx);"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+                for (var h = 0u; h < 2u; h++) {
+                    let xlo_off = ab + 3u + sub_lo * 2u + h;
+                    let xhi_off = ab + 3u + sub_hi * 2u + h;
+                    let al0 = input[at0 + xlo_off]; let ah0 = input[at0 + xhi_off];
+                    let al1 = input[at1 + xlo_off]; let ah1 = input[at1 + xhi_off];
+                    let al2 = input[at2 + xlo_off]; let ah2 = input[at2 + xhi_off];
+                    let al3 = input[at3 + xlo_off]; let ah3 = input[at3 + xhi_off];
+                    let w_off = gp * 2u + h;
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "                    let w{r} = weight[wb{r} + w_off];
+                    let wl{r} = w{r} & mask_lo; let wh{r} = (w{r} >> shift4) & mask_lo;
+                    let iv{r} = vec4<i32>(
+                        dot4(wl{r}, al0) * sc0_{r} + dot4(wh{r}, ah0) * sc1_{r},
+                        dot4(wl{r}, al1) * sc0_{r} + dot4(wh{r}, ah1) * sc1_{r},
+                        dot4(wl{r}, al2) * sc0_{r} + dot4(wh{r}, ah2) * sc1_{r},
+                        dot4(wl{r}, al3) * sc0_{r} + dot4(wh{r}, ah3) * sc1_{r},
+                    );
+                    acc{r} += vec4<f32>(iv{r}) * (dm{r}.x * dx);"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"                }
+            }
+        }
+
+        let out_base = split_id * params.split_plane + token0 * params.out_stride + params.row_offset + row0;
+        let tok_ok1 = token0 + 1u < params.tokens;
+        let tok_ok2 = token0 + 2u < params.tokens;
+        let tok_ok3 = token0 + 3u < params.tokens;
+"#,
+    );
+    for r in 0..4 {
+        writeln!(
+            s,
+            "        if (row0 + {r}u < params.rows) {{
+            output[out_base + {r}u] = bitcast<u32>(acc{r}.x);
+            if (tok_ok1) {{ output[out_base + 1u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.y); }}
+            if (tok_ok2) {{ output[out_base + 2u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.z); }}
+            if (tok_ok3) {{ output[out_base + 3u * params.out_stride + {r}u] = bitcast<u32>(acc{r}.w); }}
+        }}"
+        )
+        .unwrap();
+    }
+    s.push_str("    }
+");
+    s
+}
+
 pub fn reduce_splitk_shader_source() -> String {
     r#"
 struct ReduceParams {
@@ -555,9 +819,15 @@ fn dot4i8(w: u32, x: u32) -> i32 {
 }
 
 pub fn shader_source(quant: QuantType) -> String {
-    if quant == QuantType::Q8_0 {
-        return q8_0_dp4a_shader();
+    match quant {
+        QuantType::Q8_0 => q8_0_dp4a_shader(),
+        QuantType::Q4_K => q4_k_dp4a_shader(),
+        _ => generic_shader_source(quant),
     }
+}
+
+/// 每元素反量化的通用 kernel（入口名 `linear`）。dp4a 不可用时是 Q8_0/Q4_K 的回退。
+pub fn generic_shader_source(quant: QuantType) -> String {
     let quant_id = match quant {
         QuantType::F32 => 0,
         QuantType::F16 => 1,

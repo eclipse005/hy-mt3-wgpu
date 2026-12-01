@@ -93,8 +93,10 @@ pub(super) struct WgpuCore {
     pub(super) linear_layout: BindGroupLayout,
     pub(super) linear_pipelines: HashMap<QuantType, ComputePipeline>,
     /// 只有 Q8_0 GEMM 需要 dp4a；设备不支持时为 None，所有 token 数都走标量 kernel。
+    pub(super) q4k_dp4a: bool,
     pub(super) gemm_pipeline: Option<ComputePipeline>,
     pub(super) gemm_wide_pipeline: Option<ComputePipeline>,
+    pub(super) gemm_q4k_pipeline: Option<ComputePipeline>,
     pub(super) reduce_layout: BindGroupLayout,
     pub(super) reduce_pipeline: ComputePipeline,
     pub(super) split_k_scratch: Buffer,
@@ -183,6 +185,7 @@ impl WgpuCore {
         });
         let mut linear_pipelines = HashMap::new();
         let mut dot_product = std::env::var_os("HY_NO_DP4A").is_none();
+        let mut q4k_dp4a = false;
         for quant in [
             QuantType::F32,
             QuantType::F16,
@@ -193,7 +196,8 @@ impl WgpuCore {
             QuantType::IQ3_S,
         ] {
             let entry = wgpu_shader::entry_point(quant);
-            let mut built = if dot_product || quant != QuantType::Q8_0 {
+            let is_dp4a_quant = matches!(quant, QuantType::Q8_0 | QuantType::Q4_K);
+            let mut built = if dot_product || !is_dp4a_quant {
                 try_pipeline(
                     &device,
                     &linear_pipeline_layout,
@@ -204,6 +208,9 @@ impl WgpuCore {
             } else {
                 None
             };
+            if quant == QuantType::Q4_K && built.is_some() {
+                q4k_dp4a = true;
+            }
             if built.is_none() && quant == QuantType::Q8_0 {
                 dot_product = false;
                 built = try_pipeline(
@@ -212,6 +219,15 @@ impl WgpuCore {
                     "hy-mt3-linear-pipeline-fallback",
                     &wgpu_shader::q8_0_scalar_shader(),
                     entry,
+                );
+            } else if built.is_none() && quant == QuantType::Q4_K {
+                q4k_dp4a = false;
+                built = try_pipeline(
+                    &device,
+                    &linear_pipeline_layout,
+                    "hy-mt3-q4k-fallback",
+                    &wgpu_shader::generic_shader_source(QuantType::Q4_K),
+                    "linear",
                 );
             }
             linear_pipelines.insert(
@@ -238,6 +254,18 @@ impl WgpuCore {
                 "hy-mt3-gemm-wide-pipeline",
                 &wgpu_shader::gemm_wide_shader_source(),
                 "linear_q8_gemm_wide",
+            )
+        } else {
+            None
+        };
+
+        let gemm_q4k_pipeline = if q4k_dp4a {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-gemm-q4k-pipeline",
+                &wgpu_shader::gemm_q4k_shader_source(),
+                "linear_q4k_gemm",
             )
         } else {
             None
@@ -290,7 +318,9 @@ impl WgpuCore {
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("hy-mt3-activation-shader"),
-                source: ShaderSource::Wgsl(wgpu_activation::shader_source(quant).into()),
+                source: ShaderSource::Wgsl(
+                    wgpu_activation::shader_source_for(quant, q4k_dp4a).into(),
+                ),
             });
             let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
                 label: Some("hy-mt3-activation-pipeline"),
@@ -416,8 +446,10 @@ impl WgpuCore {
             queue,
             linear_layout,
             linear_pipelines,
+            q4k_dp4a,
             gemm_pipeline,
             gemm_wide_pipeline,
+            gemm_q4k_pipeline,
             reduce_layout,
             reduce_pipeline,
             split_k_scratch,
