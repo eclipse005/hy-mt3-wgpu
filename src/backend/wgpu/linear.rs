@@ -200,7 +200,12 @@ pub(super) fn repack_q6_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Ve
                 let within = lane % 128;
                 let local = within % 32;
                 let quadrant = within / 32;
-                let ql_idx = half * 64 + if (quadrant & 1) != 0 { local + 32 } else { local };
+                let ql_idx = half * 64
+                    + if (quadrant & 1) != 0 {
+                        local + 32
+                    } else {
+                        local
+                    };
                 let qh_idx = 128 + half * 32 + local;
                 let ql = block[ql_idx];
                 let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
@@ -591,8 +596,10 @@ impl LinearGroup {
         pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
 
         let no_gemm = std::env::var_os("HY_NO_GEMM").is_some();
-        let q8_gemm =
-            tokens > 1 && self.quant == QuantType::Q8_0 && self.core.gemm_pipeline.is_some() && !no_gemm;
+        let q8_gemm = tokens > 1
+            && self.quant == QuantType::Q8_0
+            && self.core.gemm_pipeline.is_some()
+            && !no_gemm;
         let q4k_gemm = tokens > 1
             && self.quant == QuantType::Q4_K
             && self.core.gemm_q4k_pipeline.is_some()
@@ -609,8 +616,7 @@ impl LinearGroup {
             && self.quant == QuantType::IQ3_S
             && self.core.gemm_iq3s_pipeline.is_some()
             && !no_gemm;
-        let allow_split_k =
-            tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
+        let allow_split_k = tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
 
         for chunk in &self.chunks {
             let rows = chunk.rows as u32;

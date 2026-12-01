@@ -644,8 +644,10 @@ const Q4K_DECODE: &str = r#"
     }"#;
 
 fn q4_k_dp4a_shader() -> String {
-    format!("{Q8_COMMON}
-{Q4K_DECODE}")
+    format!(
+        "{Q8_COMMON}
+{Q4K_DECODE}"
+    )
 }
 
 /// Q4_K prefill GEMM：4 行 × 4 token（BM=64, BT=32, WG=128），支持 Split-K。
@@ -806,8 +808,10 @@ pub fn gemm_q4k_shader_source() -> String {
         )
         .unwrap();
     }
-    s.push_str("    }
-");
+    s.push_str(
+        "    }
+",
+    );
     s
 }
 
@@ -895,8 +899,10 @@ const Q6K_DECODE: &str = r#"
     }"#;
 
 fn q6_k_dp4a_shader() -> String {
-    format!("{Q8_COMMON}
-{Q6K_DECODE}")
+    format!(
+        "{Q8_COMMON}
+{Q6K_DECODE}"
+    )
 }
 
 /// Q6_K prefill GEMM：4 行 × 4 token（BM=64, BT=32, WG=128），支持 Split-K。
@@ -1039,8 +1045,10 @@ pub fn gemm_q6k_shader_source() -> String {
         )
         .unwrap();
     }
-    s.push_str("    }
-");
+    s.push_str(
+        "    }
+",
+    );
     s
 }
 

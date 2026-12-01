@@ -755,7 +755,10 @@ fn q8_gemm_fused_case(model: &HunyuanDense) {
         }
     }
     println!("gemm fused_qkv {rows}x{cols} per_token={per_token:?}");
-    assert!(per_token[1..].iter().all(|diff| *diff < 1e-3), "fused per_token={per_token:?}");
+    assert!(
+        per_token[1..].iter().all(|diff| *diff < 1e-3),
+        "fused per_token={per_token:?}"
+    );
 }
 
 fn q8_gemm_case(model: &HunyuanDense, name: &str, tensor: &crate::model::QuantTensor) {
@@ -857,8 +860,15 @@ fn q8_gemm_microbenchmark() {
             rows * 32 * 4,
             BufferUsages::COPY_SRC,
         );
-        let linear =
-            WgpuLinear::new(core.clone(), &model, tensor, &input_buffer, &output_buffer, 32).unwrap();
+        let linear = WgpuLinear::new(
+            core.clone(),
+            &model,
+            tensor,
+            &input_buffer,
+            &output_buffer,
+            32,
+        )
+        .unwrap();
         for _ in 0..2 {
             let mut encoder = core.device.create_command_encoder(&Default::default());
             {
@@ -894,7 +904,6 @@ fn q8_gemm_microbenchmark() {
         );
     }
 }
-
 
 #[test]
 #[ignore = "requires a wgpu adapter"]
@@ -937,48 +946,56 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 "#;
-    let module = core.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("dp4a-bench"),
-        source: wgpu::ShaderSource::Wgsl(src.into()),
-    });
-    let layout = core.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+    let module = core
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dp4a-bench"),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
+        });
+    let layout = core
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-        ],
-    });
-    let pipeline_layout = core.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
-    let pipeline = core.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: Some(&pipeline_layout),
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
+            ],
+        });
+    let pipeline_layout = core
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+    let pipeline = core
+        .device
+        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
     let iterations = 4096u32;
     let params = core.device.create_buffer(&BufferDescriptor {
         label: None,
@@ -1042,43 +1059,46 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
 }
 
-
 /// 纯 ALU 吞吐：dp4a（一条指令 4 个 int8 MAC）vs f32 FMA（一条指令 1 个 MAC）。
 /// 用来回答「在给定 GPU 上 int8 点积和反量化后 FP32 哪条路线的上限更高」。
 #[test]
 #[ignore = "requires a wgpu adapter"]
 fn alu_throughput() {
     let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, 1).unwrap());
-    let layout = core.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+    let layout = core
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: false },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            },
-        ],
-    });
-    let pipeline_layout = core.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
+            ],
+        });
+    let pipeline_layout = core
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
     let iterations = 2048u32;
     let params = core.device.create_buffer(&BufferDescriptor {
         label: None,
@@ -1107,22 +1127,23 @@ fn alu_throughput() {
     let threads = groups as f64 * 128.0;
     let ops = threads * iterations as f64 * 16.0;
 
-    for (name, source, macs_per_op) in [
-        ("dp4a", DP4A_SRC, 4.0),
-        ("fma", FMA_SRC, 1.0),
-    ] {
-        let module = core.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(name),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let pipeline = core.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(name),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+    for (name, source, macs_per_op) in [("dp4a", DP4A_SRC, 4.0), ("fma", FMA_SRC, 1.0)] {
+        let module = core
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let pipeline = core
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         for _ in 0..2 {
             let mut encoder = core.device.create_command_encoder(&Default::default());
             {
@@ -1351,14 +1372,8 @@ fn shader_tiles_match_rust() {
     assert_eq!(wgsl_const(&gemm, "GEMM_BT"), super::tiles::GEMM_TOKENS);
 
     for (name, k_quant) in [
-        (
-            "iq2s",
-            crate::gguf::QuantType::IQ2_S,
-        ),
-        (
-            "iq3s",
-            crate::gguf::QuantType::IQ3_S,
-        ),
+        ("iq2s", crate::gguf::QuantType::IQ2_S),
+        ("iq3s", crate::gguf::QuantType::IQ3_S),
     ] {
         let decode = super::super::wgpu_shader::shader_source(k_quant);
         assert_eq!(
@@ -1393,7 +1408,6 @@ fn shader_tiles_match_rust() {
     let wide = super::super::wgpu_shader::gemm_wide_shader_source();
     assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
     assert_eq!(wgsl_const(&wide, "GEMM_BT"), super::tiles::GEMM_TOKENS);
-
 }
 
 /// 覆盖 online softmax 的多 tile 路径（position > 64 会触发 rescale）。
@@ -1448,7 +1462,13 @@ fn attention_multi_tile_matches_cpu() {
     );
     let op = core.op(
         "attention",
-        OpParams::new(dim as u32, heads as u32, kv_heads as u32, capacity as u32, last as u32),
+        OpParams::new(
+            dim as u32,
+            heads as u32,
+            kv_heads as u32,
+            capacity as u32,
+            last as u32,
+        ),
         &query_buffer,
         &kv_buffer,
         &core.scratch,
@@ -1582,7 +1602,12 @@ fn k_quant_repack_round_trip() {
             let within = lane % 128;
             let local = within % 32;
             let quadrant = within / 32;
-            let ql_idx = half * 64 + if (quadrant & 1) != 0 { local + 32 } else { local };
+            let ql_idx = half * 64
+                + if (quadrant & 1) != 0 {
+                    local + 32
+                } else {
+                    local
+                };
             let qh_idx = 128 + half * 32 + local;
             let ql = block[ql_idx];
             let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };

@@ -347,10 +347,14 @@ impl WgpuBackend {
                 silu,
             });
             core.device.poll(wgpu::PollType::wait_indefinitely())?;
+            // 加载期 write_buffer 只进 staging，真正上传发生在下一次 submit。按层 submit
+            // 一次，把 5 GB 权重拆成 32 份，避免单个 submit 卡住几秒撞上 Windows 2 秒
+            // TDR（7B 模型此前就是被这一个提交打死的）。
+            core.queue.submit([]);
+            core.device.poll(wgpu::PollType::wait_indefinitely())?;
         }
 
-        // 加载期所有 write_buffer 只是排队进 staging；空 submit 会把它们真的推给 GPU，
-        // 否则 1.9 GB 权重会挂在第一次 forward 的 submit 上（实测 ~2.2 s 的冷启动）。
+        // 尾批（output / norm 等）仍需一次最终冲刷。
         core.queue.submit([]);
         core.device.poll(wgpu::PollType::wait_indefinitely())?;
 
