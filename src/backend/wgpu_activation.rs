@@ -12,6 +12,10 @@ pub(crate) const Q8_0_ACT_WORDS_PER_BLOCK: u32 = 12;
 //   vec4[3..19): 16 个 vec4 = 256 个打包 int8
 pub(crate) const Q4_K_ACT_WORDS_PER_BLOCK: u32 = 76;
 
+// 仅测试使用（tests.rs 的 naga 校验 / 布局探针）：非测试构建直接编译掉，
+// 避免 dead_code 告警。wgpu_activation 本身是 backend 内的私有模块，
+// 不属于 crate 公开 API。
+#[cfg(test)]
 pub fn activation_words(quant: QuantType, cols: usize) -> usize {
     activation_words_for(quant, cols, true)
 }
@@ -27,6 +31,8 @@ pub fn activation_words_for(quant: QuantType, cols: usize, dp4a: bool) -> usize 
     }
 }
 
+// 仅测试使用（tests.rs 的 naga 校验），生产路径走 shader_source_for。
+#[cfg(test)]
 pub fn shader_source(quant: QuantType) -> String {
     shader_source_for(quant, true)
 }

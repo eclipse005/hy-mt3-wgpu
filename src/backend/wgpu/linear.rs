@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, Buffer, BufferDescriptor, BufferUsages,
     ComputePass, ComputePipeline,
@@ -125,30 +127,31 @@ fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let qs_row_words = num_pairs * 16;
     let mut qs = vec![0u32; rows * qs_row_words];
     let mut scales = vec![0u32; rows * scales_stride];
-    for row in 0..rows {
-        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
-        let qs_row = &mut qs[row * qs_row_words..(row + 1) * qs_row_words];
-        let scale_row = &mut scales[row * scales_stride..(row + 1) * scales_stride];
-        for pair in 0..num_pairs {
-            let lo = pair * 2;
-            let hi = lo + 1;
-            let lo_block = &src_row[lo * 34..(lo + 1) * 34];
-            let mut scale_word = u32::from(u16::from_le_bytes([lo_block[0], lo_block[1]]));
-            if hi < blocks {
-                let hi_block = &src_row[hi * 34..(hi + 1) * 34];
-                scale_word |= u32::from(u16::from_le_bytes([hi_block[0], hi_block[1]])) << 16;
-                for word in 0..8 {
-                    let at = hi_block[2 + word * 4..2 + word * 4 + 4].try_into().unwrap();
-                    qs_row[num_pairs * 8 + pair * 8 + word] = u32::from_le_bytes(at);
+    // 逐行并行：每行输出只依赖自己的输入行，跨行零共享，结果与串行版逐位一致。
+    qs.par_chunks_mut(qs_row_words)
+        .zip(scales.par_chunks_mut(scales_stride))
+        .zip(data.par_chunks(src_row_bytes))
+        .for_each(|((qs_row, scale_row), src_row)| {
+            for pair in 0..num_pairs {
+                let lo = pair * 2;
+                let hi = lo + 1;
+                let lo_block = &src_row[lo * 34..(lo + 1) * 34];
+                let mut scale_word = u32::from(u16::from_le_bytes([lo_block[0], lo_block[1]]));
+                if hi < blocks {
+                    let hi_block = &src_row[hi * 34..(hi + 1) * 34];
+                    scale_word |= u32::from(u16::from_le_bytes([hi_block[0], hi_block[1]])) << 16;
+                    for word in 0..8 {
+                        let at = hi_block[2 + word * 4..2 + word * 4 + 4].try_into().unwrap();
+                        qs_row[num_pairs * 8 + pair * 8 + word] = u32::from_le_bytes(at);
+                    }
                 }
+                for word in 0..8 {
+                    let at = lo_block[2 + word * 4..2 + word * 4 + 4].try_into().unwrap();
+                    qs_row[pair * 8 + word] = u32::from_le_bytes(at);
+                }
+                scale_row[pair] = scale_word;
             }
-            for word in 0..8 {
-                let at = lo_block[2 + word * 4..2 + word * 4 + 4].try_into().unwrap();
-                qs_row[pair * 8 + word] = u32::from_le_bytes(at);
-            }
-            scale_row[pair] = scale_word;
-        }
-    }
+        });
     (
         bytemuck::cast_slice(&qs).to_vec(),
         bytemuck::cast_slice(&scales).to_vec(),
@@ -163,16 +166,16 @@ pub(super) fn repack_q4_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Ve
     let src_row_bytes = sbs * 144;
     let mut qs = vec![0u8; rows * sbs * 128];
     let mut scales = vec![0u8; rows * sbs * 16];
-    for row in 0..rows {
-        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
-        let qs_row = &mut qs[row * sbs * 128..(row + 1) * sbs * 128];
-        let sc_row = &mut scales[row * sbs * 16..(row + 1) * sbs * 16];
-        for sb in 0..sbs {
-            let block = &src_row[sb * 144..(sb + 1) * 144];
-            sc_row[sb * 16..(sb + 1) * 16].copy_from_slice(&block[0..16]);
-            qs_row[sb * 128..(sb + 1) * 128].copy_from_slice(&block[16..144]);
-        }
-    }
+    qs.par_chunks_mut(sbs * 128)
+        .zip(scales.par_chunks_mut(sbs * 16))
+        .zip(data.par_chunks(src_row_bytes))
+        .for_each(|((qs_row, sc_row), src_row)| {
+            for sb in 0..sbs {
+                let block = &src_row[sb * 144..(sb + 1) * 144];
+                sc_row[sb * 16..(sb + 1) * 16].copy_from_slice(&block[0..16]);
+                qs_row[sb * 128..(sb + 1) * 128].copy_from_slice(&block[16..144]);
+            }
+        });
     (qs, scales)
 }
 
@@ -185,50 +188,51 @@ pub(super) fn repack_q6_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Ve
     let src_row_bytes = sbs * 210;
     let mut qs = vec![0u32; rows * sbs * 64];
     let mut scales = vec![0u32; rows * sbs * 5];
-    for row in 0..rows {
-        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
-        let qs_row = &mut qs[row * sbs * 64..(row + 1) * sbs * 64];
-        let sc_row = &mut scales[row * sbs * 5..(row + 1) * sbs * 5];
-        for sb in 0..sbs {
-            let block = &src_row[sb * 210..(sb + 1) * 210];
-            // GGUF 布局展开：u = q（0..63），按线性权重顺序写进 64 个 u32
-            let mut word = 0u32;
-            let mut shift = 0u32;
-            let mut word_index = 0usize;
-            for lane in 0..256usize {
-                let half = lane / 128;
-                let within = lane % 128;
-                let local = within % 32;
-                let quadrant = within / 32;
-                let ql_idx = half * 64
-                    + if (quadrant & 1) != 0 {
-                        local + 32
-                    } else {
-                        local
-                    };
-                let qh_idx = 128 + half * 32 + local;
-                let ql = block[ql_idx];
-                let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
-                let high = (block[qh_idx] >> (quadrant * 2)) & 0x03;
-                let value = u32::from(low | (high << 4));
-                word |= value << shift;
-                shift += 8;
-                if shift == 32 {
-                    qs_row[sb * 64 + word_index] = word;
-                    word_index += 1;
-                    word = 0;
-                    shift = 0;
+    // 最重的重排（每 super-block 逐 lane 解包 256 个权重），按行并行收益最大。
+    qs.par_chunks_mut(sbs * 64)
+        .zip(scales.par_chunks_mut(sbs * 5))
+        .zip(data.par_chunks(src_row_bytes))
+        .for_each(|((qs_row, sc_row), src_row)| {
+            for sb in 0..sbs {
+                let block = &src_row[sb * 210..(sb + 1) * 210];
+                // GGUF 布局展开：u = q（0..63），按线性权重顺序写进 64 个 u32
+                let mut word = 0u32;
+                let mut shift = 0u32;
+                let mut word_index = 0usize;
+                for lane in 0..256usize {
+                    let half = lane / 128;
+                    let within = lane % 128;
+                    let local = within % 32;
+                    let quadrant = within / 32;
+                    let ql_idx = half * 64
+                        + if (quadrant & 1) != 0 {
+                            local + 32
+                        } else {
+                            local
+                        };
+                    let qh_idx = 128 + half * 32 + local;
+                    let ql = block[ql_idx];
+                    let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
+                    let high = (block[qh_idx] >> (quadrant * 2)) & 0x03;
+                    let value = u32::from(low | (high << 4));
+                    word |= value << shift;
+                    shift += 8;
+                    if shift == 32 {
+                        qs_row[sb * 64 + word_index] = word;
+                        word_index += 1;
+                        word = 0;
+                        shift = 0;
+                    }
+                }
+
+                let sc_sb = &mut sc_row[sb * 5..(sb + 1) * 5];
+                sc_sb[0] = u32::from(u16::from_le_bytes([block[208], block[209]]));
+                for w in 0..4usize {
+                    let at = block[192 + w * 4..192 + w * 4 + 4].try_into().unwrap();
+                    sc_sb[1 + w] = u32::from_le_bytes(at);
                 }
             }
-
-            let sc_sb = &mut sc_row[sb * 5..(sb + 1) * 5];
-            sc_sb[0] = u32::from(u16::from_le_bytes([block[208], block[209]]));
-            for w in 0..4usize {
-                let at = block[192 + w * 4..192 + w * 4 + 4].try_into().unwrap();
-                sc_sb[1 + w] = u32::from_le_bytes(at);
-            }
-        }
-    }
+        });
     (
         bytemuck::cast_slice(&qs).to_vec(),
         bytemuck::cast_slice(&scales).to_vec(),
@@ -243,22 +247,22 @@ pub(super) fn repack_iq3_s(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, V
     let src_row_bytes = sbs * 110;
     let mut qs = vec![0u8; rows * sbs * 96];
     let mut scales = vec![0u32; rows * sbs * 4];
-    for row in 0..rows {
-        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
-        let qs_row = &mut qs[row * sbs * 96..(row + 1) * sbs * 96];
-        let sc_row = &mut scales[row * sbs * 4..(row + 1) * sbs * 4];
-        for sb in 0..sbs {
-            let block = &src_row[sb * 110..(sb + 1) * 110];
-            qs_row[sb * 96..sb * 96 + 64].copy_from_slice(&block[2..66]);
-            qs_row[sb * 96 + 64..sb * 96 + 96].copy_from_slice(&block[74..106]);
+    qs.par_chunks_mut(sbs * 96)
+        .zip(scales.par_chunks_mut(sbs * 4))
+        .zip(data.par_chunks(src_row_bytes))
+        .for_each(|((qs_row, sc_row), src_row)| {
+            for sb in 0..sbs {
+                let block = &src_row[sb * 110..(sb + 1) * 110];
+                qs_row[sb * 96..sb * 96 + 64].copy_from_slice(&block[2..66]);
+                qs_row[sb * 96 + 64..sb * 96 + 96].copy_from_slice(&block[74..106]);
 
-            let sc_sb = &mut sc_row[sb * 4..(sb + 1) * 4];
-            sc_sb[0] = u32::from(u16::from_le_bytes([block[0], block[1]]));
-            sc_sb[1] = u32::from_le_bytes(block[106..110].try_into().unwrap());
-            sc_sb[2] = u32::from_le_bytes(block[66..70].try_into().unwrap());
-            sc_sb[3] = u32::from_le_bytes(block[70..74].try_into().unwrap());
-        }
-    }
+                let sc_sb = &mut sc_row[sb * 4..(sb + 1) * 4];
+                sc_sb[0] = u32::from(u16::from_le_bytes([block[0], block[1]]));
+                sc_sb[1] = u32::from_le_bytes(block[106..110].try_into().unwrap());
+                sc_sb[2] = u32::from_le_bytes(block[66..70].try_into().unwrap());
+                sc_sb[3] = u32::from_le_bytes(block[70..74].try_into().unwrap());
+            }
+        });
     (qs, bytemuck::cast_slice(&scales).to_vec())
 }
 
@@ -270,22 +274,22 @@ pub(super) fn repack_iq2_s(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, V
     let src_row_bytes = sbs * 82;
     let mut qs = vec![0u8; rows * sbs * 64];
     let mut scales = vec![0u32; rows * sbs * 5];
-    for row in 0..rows {
-        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
-        let qs_row = &mut qs[row * sbs * 64..(row + 1) * sbs * 64];
-        let sc_row = &mut scales[row * sbs * 5..(row + 1) * sbs * 5];
-        for sb in 0..sbs {
-            let block = &src_row[sb * 82..(sb + 1) * 82];
-            qs_row[sb * 64..(sb + 1) * 64].copy_from_slice(&block[2..66]);
+    qs.par_chunks_mut(sbs * 64)
+        .zip(scales.par_chunks_mut(sbs * 5))
+        .zip(data.par_chunks(src_row_bytes))
+        .for_each(|((qs_row, sc_row), src_row)| {
+            for sb in 0..sbs {
+                let block = &src_row[sb * 82..(sb + 1) * 82];
+                qs_row[sb * 64..(sb + 1) * 64].copy_from_slice(&block[2..66]);
 
-            let sc_sb = &mut sc_row[sb * 5..(sb + 1) * 5];
-            sc_sb[0] = u32::from(u16::from_le_bytes([block[0], block[1]]));
-            sc_sb[1] = u32::from_le_bytes(block[66..70].try_into().unwrap());
-            sc_sb[2] = u32::from_le_bytes(block[70..74].try_into().unwrap());
-            sc_sb[3] = u32::from_le_bytes(block[74..78].try_into().unwrap());
-            sc_sb[4] = u32::from_le_bytes(block[78..82].try_into().unwrap());
-        }
-    }
+                let sc_sb = &mut sc_row[sb * 5..(sb + 1) * 5];
+                sc_sb[0] = u32::from(u16::from_le_bytes([block[0], block[1]]));
+                sc_sb[1] = u32::from_le_bytes(block[66..70].try_into().unwrap());
+                sc_sb[2] = u32::from_le_bytes(block[70..74].try_into().unwrap());
+                sc_sb[3] = u32::from_le_bytes(block[74..78].try_into().unwrap());
+                sc_sb[4] = u32::from_le_bytes(block[78..82].try_into().unwrap());
+            }
+        });
     (qs, bytemuck::cast_slice(&scales).to_vec())
 }
 
@@ -313,11 +317,24 @@ impl LinearGroup {
         let quant = first.quant();
         let row_bytes = first.info.byte_len / first.rows();
         let mut rows = 0usize;
-        let mut data = Vec::new();
         for tensor in tensors {
             rows += tensor.rows();
-            data.extend_from_slice(model.tensor_data(tensor));
         }
+        // 单 tensor group（最常见的 100+ MB FFN 权重）直接借用 GGUF 数据，
+        // 免去先把整个张量复制进临时 Vec；只有混量化 / fused 多 tensor 才拼接。
+        let data: Cow<'_, [u8]> = if tensors.len() == 1 {
+            Cow::Borrowed(model.tensor_data(first))
+        } else {
+            let total_bytes: usize = tensors
+                .iter()
+                .map(|tensor| model.tensor_data(tensor).len())
+                .sum();
+            let mut owned = Vec::with_capacity(total_bytes);
+            for tensor in tensors {
+                owned.extend_from_slice(model.tensor_data(tensor));
+            }
+            Cow::Owned(owned)
+        };
 
         let q4k_fast = quant == QuantType::Q4_K && core.q4k_dp4a;
         let q6k_fast = quant == QuantType::Q6_K && core.q6k_dp4a;

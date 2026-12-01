@@ -1923,7 +1923,14 @@ fn k_quant_repack_round_trip() {
     assert_eq!(worst, 0, "重排后的权重语义必须与 GGUF 完全一致");
 }
 
-/// Q4_K/Q6_K 共用的打包 Q8_K 激活布局探针：d、16 个 bsum16、256 个 int8 全部对拍。
+/// Q4_K / Q6_K 两条打包 Q8_K 激活流水线的对拍：d、256 个 int8、以及
+/// 8 个 bsum 字全部逐位对拍——Q4_K 是 8 个 i32 的 32-元素和（bsum32），
+/// Q6_K 是 8 个 u32、每个装 2 个 i16 的 16-元素和（bsum16）。
+///
+/// CPU 线性扫描取首个严格更大的 |v|，GPU 树归约在平局时保留左侧；块内若
+/// 同时存在 ±amax 两个精确值，两边可能选中相反符号，此时 d/qs/bsum 整体
+/// 翻号（(-d)*(-q) == d*q，数学等价），允许按 sign = -1 对拍；无平局的块
+/// 必须逐位精确一致，不许放宽。
 #[test]
 #[ignore = "requires a wgpu adapter"]
 fn q8_k_activation_matches_cpu() {
@@ -1939,7 +1946,14 @@ fn q8_k_activation_matches_cpu() {
     }
     let input_buffer = f32_buffer(&core, &flat);
     let blocks = cols / 256;
-    let words = blocks * 76 * tokens;
+    // buffer 大小直接用生产侧的 activation_words（dp4a 路径下两种 K 量化
+    // 同为 76 词/block），不在测试里硬编码。
+    let words = super::super::wgpu_activation::activation_words(QuantType::Q4_K, cols) * tokens;
+    assert_eq!(
+        super::super::wgpu_activation::activation_words(QuantType::Q6_K, cols) * tokens,
+        words,
+        "Q4_K/Q6_K 的 dp4a 激活布局必须同尺寸"
+    );
     let output_buffer = storage_buffer(
         &core.device,
         "q8k-act-output",
@@ -1972,57 +1986,98 @@ fn q8_k_activation_matches_cpu() {
             },
         ],
     });
-    let mut encoder = core.device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(core.activation_pipelines.get(&QuantType::Q4_K).unwrap());
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(blocks as u32, tokens as u32, 1);
-    }
-    core.queue.submit([encoder.finish()]);
-    let gpu = read_u32(&core, &output_buffer, words);
 
-    for (t, token_input) in flat.chunks_exact(cols).enumerate() {
-        let QuantActivation::Q8_K(cpu) = quantize_activation(token_input, QuantType::Q4_K).unwrap()
-        else {
-            panic!("expected Q8_K activation");
-        };
-        let offset = t * blocks * 76;
-        let mut d_mismatch = 0;
-        let mut bsum_mismatch = 0;
-        let mut q_mismatch = 0;
-        let mut first = None;
-        for (block, cpu_block) in cpu.iter().enumerate() {
-            let d = f32::from_bits(gpu[offset + block * 76]);
-            if (d - cpu_block.d).abs() > 1e-9 {
-                d_mismatch += 1;
-            }
-            for j in 0..8usize {
-                let word = gpu[offset + block * 76 + 4 + j];
-                let lo = (word & 0xffff) as i16 as i32;
-                let hi = ((word >> 16) & 0xffff) as i16 as i32;
-                let expect_lo = cpu_block.bsums[j * 2];
-                let expect_hi = cpu_block.bsums[j * 2 + 1];
-                if lo != expect_lo || hi != expect_hi {
-                    bsum_mismatch += 1;
-                    if first.is_none() {
-                        first = Some((j, lo, expect_lo, hi, expect_hi));
+    for (quant, bsum16) in [(QuantType::Q4_K, false), (QuantType::Q6_K, true)] {
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(core.activation_pipelines.get(&quant).unwrap());
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(blocks as u32, tokens as u32, 1);
+        }
+        core.queue.submit([encoder.finish()]);
+        let gpu = read_u32(&core, &output_buffer, words);
+
+        for (t, token_input) in flat.chunks_exact(cols).enumerate() {
+            let QuantActivation::Q8_K(cpu) = quantize_activation(token_input, quant).unwrap()
+            else {
+                panic!("expected Q8_K activation");
+            };
+            let offset = t * blocks * 76;
+            let mut d_mismatch = 0;
+            let mut bsum_mismatch = 0;
+            let mut q_mismatch = 0;
+            let mut first: Option<String> = None;
+            for (block, (cpu_block, input_block)) in
+                cpu.iter().zip(token_input.chunks_exact(256)).enumerate()
+            {
+                // 复现 CPU 扫描选出的 max（首个严格更大的 |v|），再判断块内
+                // 是否存在精确的 ±amax 平局。
+                let mut amax = 0.0f32;
+                let mut max_val = 0.0f32;
+                for &value in input_block {
+                    let ax = value.abs();
+                    if ax > amax {
+                        amax = ax;
+                        max_val = value;
+                    }
+                }
+                let has_tie = input_block.iter().any(|&v| v == -max_val);
+
+                let gpu_d = f32::from_bits(gpu[offset + block * 76]);
+                // sign 由 d 定，随后 qs/bsum 必须用同一个 sign：翻号是全块的。
+                let sign = if (gpu_d - cpu_block.d).abs() <= 1e-9 {
+                    1i32
+                } else if has_tie && (-gpu_d - cpu_block.d).abs() <= 1e-9 {
+                    -1i32
+                } else {
+                    d_mismatch += 1;
+                    1i32
+                };
+                for j in 0..8usize {
+                    let word = gpu[offset + block * 76 + 4 + j];
+                    if bsum16 {
+                        // Q6_K：每个 u32 装 2 个 i16 的 16-元素和。
+                        let lo = (word & 0xffff) as i16 as i32;
+                        let hi = ((word >> 16) & 0xffff) as i16 as i32;
+                        let expect_lo = sign * cpu_block.bsums[j * 2];
+                        let expect_hi = sign * cpu_block.bsums[j * 2 + 1];
+                        if lo != expect_lo || hi != expect_hi {
+                            bsum_mismatch += 1;
+                            if first.is_none() {
+                                first = Some(format!(
+                                    "bsum16[{j}] gpu=({lo},{hi}) expect=({expect_lo},{expect_hi})"
+                                ));
+                            }
+                        }
+                    } else {
+                        // Q4_K：8 个 i32 的 32-元素和。
+                        let expect = sign * (cpu_block.bsums[j * 2] + cpu_block.bsums[j * 2 + 1]);
+                        if word as i32 != expect {
+                            bsum_mismatch += 1;
+                            if first.is_none() {
+                                first = Some(format!(
+                                    "bsum32[{j}] gpu={} expect={expect}",
+                                    word as i32
+                                ));
+                            }
+                        }
+                    }
+                }
+                for lane in 0..256usize {
+                    let word = gpu[offset + block * 76 + 12 + lane / 4];
+                    let q = (((word >> ((lane % 4) * 8)) & 0xff) as u8) as i8;
+                    if q as i32 != sign * cpu_block.qs[lane] as i32 {
+                        q_mismatch += 1;
                     }
                 }
             }
-            for lane in 0..256usize {
-                let word = gpu[offset + block * 76 + 12 + lane / 4];
-                let q = (((word >> ((lane % 4) * 8)) & 0xff) as u8) as i8;
-                if q != cpu_block.qs[lane] {
-                    q_mismatch += 1;
-                }
-            }
+            println!(
+                "{quant} token {t}: d_mismatch={d_mismatch} bsum_mismatch={bsum_mismatch} q_mismatch={q_mismatch} first={first:?}"
+            );
+            assert_eq!(d_mismatch, 0, "{quant} token {t} d");
+            assert_eq!(bsum_mismatch, 0, "{quant} token {t} bsum");
+            assert_eq!(q_mismatch, 0, "{quant} token {t} q");
         }
-        println!(
-            "token {t}: d_mismatch={d_mismatch} bsum_mismatch={bsum_mismatch} q_mismatch={q_mismatch} first={first:?}"
-        );
-        assert_eq!(d_mismatch, 0, "token {t} d");
-        assert_eq!(bsum_mismatch, 0, "token {t} bsum");
-        assert_eq!(q_mismatch, 0, "token {t} q");
     }
 }

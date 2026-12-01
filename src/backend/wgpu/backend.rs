@@ -184,7 +184,10 @@ impl WgpuBackend {
 
         let output_tensor = model.output.as_ref().unwrap_or(&model.token_embd);
         let output = WgpuLinear::new(core.clone(), model, output_tensor, &last_norm, &logits, 1)?;
-        core.device.poll(wgpu::PollType::wait_indefinitely())?;
+        // 流水线起点：output/token_embd 的 staging 写入已入队，立即 submit 让它开始
+        // 上传，与 layer 0 的 CPU repack 重叠；不再阻塞等待。
+        // prev_submit 记录“上一次 submit”的索引：任意时刻最多 1 层的上传在飞。
+        let mut prev_submit: Option<wgpu::SubmissionIndex> = Some(core.queue.submit([]));
         let attn_norm = weight_buffer(&core, &model.layers[0].attn_norm);
         let initial_norm = core.op(
             "rms_norm",
@@ -346,15 +349,29 @@ impl WgpuBackend {
                 residual_next,
                 silu,
             });
-            core.device.poll(wgpu::PollType::wait_indefinitely())?;
             // 加载期 write_buffer 只进 staging，真正上传发生在下一次 submit。按层 submit
             // 一次，把 5 GB 权重拆成 32 份，避免单个 submit 卡住几秒撞上 Windows 2 秒
             // TDR（7B 模型此前就是被这一个提交打死的）。
-            core.queue.submit([]);
-            core.device.poll(wgpu::PollType::wait_indefinitely())?;
+            // 流水线：先等上一次 submit 完成（保证最多 1 层 staging 在飞，同时封顶
+            // host 内存与 PCIe 队列深度），再 submit 本层——本层的 CPU repack 刚刚
+            // 已经和上一层的 PCIe 上传重叠过了。
+            if let Some(submission) = prev_submit.take() {
+                core.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: None,
+                })?;
+            }
+            prev_submit = Some(core.queue.submit([]));
         }
 
-        // 尾批（output / norm 等）仍需一次最终冲刷。
+        // 尾批（output / norm 等）仍需一次最终冲刷：先等最后一层的 submit 完成，
+        // 再冲一次剩余 write_buffer 并等 GPU 空闲。
+        if let Some(submission) = prev_submit.take() {
+            core.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })?;
+        }
         core.queue.submit([]);
         core.device.poll(wgpu::PollType::wait_indefinitely())?;
 
