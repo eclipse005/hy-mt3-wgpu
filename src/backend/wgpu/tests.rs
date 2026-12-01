@@ -897,7 +897,6 @@ fn shader_sources_validate() {
         ("linear_f32", super::super::wgpu_shader::shader_source(crate::gguf::QuantType::F32)),
         ("linear_q8", super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0)),
         ("gemm", super::super::wgpu_shader::gemm_shader_source()),
-        ("gemm_wide", super::super::wgpu_shader::gemm_wide_shader_source()),
         ("ops", super::super::wgpu_ops::shader_source()),
         (
             "activation_q8",
@@ -921,4 +920,150 @@ fn shader_sources_validate() {
         }
     }
     println!("all shader sources validate");
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn dp4a_throughput() {
+    let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, 1).unwrap());
+    let src = r#"
+struct P { n: u32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let c = gid.x * 40503u + 7u;
+    let b = gid.x * 2654435761u + 1u;
+    var s0 = 0; var s1 = 0; var s2 = 0; var s3 = 0;
+    var s4 = 0; var s5 = 0; var s6 = 0; var s7 = 0;
+    var s8 = 0; var s9 = 0; var sa = 0; var sb = 0;
+    var sc = 0; var sd = 0; var se = 0; var sf = 0;
+    for (var i = 0u; i < p.n; i++) {
+        let bb = b + i;
+        s0 += dot4I8Packed(bb + 0u, c);
+        s1 += dot4I8Packed(bb + 1u, c);
+        s2 += dot4I8Packed(bb + 2u, c);
+        s3 += dot4I8Packed(bb + 3u, c);
+        s4 += dot4I8Packed(bb + 4u, c);
+        s5 += dot4I8Packed(bb + 5u, c);
+        s6 += dot4I8Packed(bb + 6u, c);
+        s7 += dot4I8Packed(bb + 7u, c);
+        s8 += dot4I8Packed(bb + 8u, c);
+        s9 += dot4I8Packed(bb + 9u, c);
+        sa += dot4I8Packed(bb + 10u, c);
+        sb += dot4I8Packed(bb + 11u, c);
+        sc += dot4I8Packed(bb + 12u, c);
+        sd += dot4I8Packed(bb + 13u, c);
+        se += dot4I8Packed(bb + 14u, c);
+        sf += dot4I8Packed(bb + 15u, c);
+    }
+    let total = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + sa + sb + sc + sd + se + sf;
+    if (total == 123456789) {
+        out[0] = u32(total);
+    }
+}
+"#;
+    let module = core.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("dp4a-bench"),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    });
+    let layout = core.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = core.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = core.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let iterations = 4096u32;
+    let params = core.device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    core.queue
+        .write_buffer(&params, 0, bytemuck::cast_slice(&[iterations]));
+    let out = storage_buffer(&core.device, "dp4a-out", 4, BufferUsages::COPY_SRC);
+    let bind_group = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: out.as_entire_binding(),
+            },
+        ],
+    });
+    let groups = 1920u32;
+    let threads = groups as f64 * 128.0;
+    let dp4a_ops = threads * iterations as f64 * 16.0;
+    for _ in 0..2 {
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        core.queue.submit([encoder.finish()]);
+        core.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let rounds = 5;
+    for _ in 0..rounds {
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        core.queue.submit([encoder.finish()]);
+        core.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+    println!(
+        "dp4a: {ms:.3} ms  {:.2} Gdp4a/s  {:.2} TMAC/s  (theoretical 3.67 Gdp4a/s, 14.7 TMAC/s)",
+        dp4a_ops / ms / 1e6,
+        dp4a_ops * 4.0 / ms / 1e9
+    );
 }
