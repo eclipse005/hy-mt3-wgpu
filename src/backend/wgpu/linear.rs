@@ -596,11 +596,11 @@ impl LinearGroup {
         pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
 
         let no_gemm = std::env::var_os("HY_NO_GEMM").is_some();
-        let q8_gemm = tokens > 1
+        let k_gemm_tokens = tokens >= GEMM_MIN_TOKENS;
+        let q8_gemm = k_gemm_tokens
             && self.quant == QuantType::Q8_0
             && self.core.gemm_pipeline.is_some()
             && !no_gemm;
-        let k_gemm_tokens = tokens >= GEMM_MIN_TOKENS;
         let q4k_gemm = k_gemm_tokens
             && self.quant == QuantType::Q4_K
             && self.core.gemm_q4k_pipeline.is_some()
@@ -631,38 +631,34 @@ impl LinearGroup {
                     && chunk.split_bind_group.is_some()
                     && self.split_reduce.is_some()
                     && max_sk > 1;
+                // Q8_0 也换到 BT=64 tile：行块分界与 K 量化一致——大行块（gate_up）
+                // 走 wide 128 行 tile；中/小行块优先 narrow + Split-K（narrow 的
+                // workgroup 数是 wide 的 2 倍，同样的权重流量下并发更高，wide+Split-K
+                // 被 narrow+Split-K 支配）。
                 let use_wide = self.core.gemm_wide_pipeline.is_some();
-                let wide_base = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_TOKENS);
-                let narrow_base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_TOKENS);
+                let wide_base = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_K_TOKENS);
+                let narrow_base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_K_TOKENS);
 
                 let (pipeline, row_tile, token_tile, split_k) =
                     if use_wide && wide_base >= TARGET_SPLIT_K_WGS {
                         (
                             &self.core.gemm_wide_pipeline,
                             GEMM_WIDE_ROWS,
-                            GEMM_TOKENS,
-                            1u32,
-                        )
-                    } else if use_wide && can_split && wide_base * max_sk >= MIN_WORKGROUPS {
-                        let sk = TARGET_SPLIT_K_WGS.div_ceil(wide_base).clamp(1, max_sk);
-                        (
-                            &self.core.gemm_wide_pipeline,
-                            GEMM_WIDE_ROWS,
-                            GEMM_TOKENS,
-                            sk,
-                        )
-                    } else if use_wide && wide_base >= MIN_WORKGROUPS {
-                        (
-                            &self.core.gemm_wide_pipeline,
-                            GEMM_WIDE_ROWS,
-                            GEMM_TOKENS,
+                            GEMM_K_TOKENS,
                             1u32,
                         )
                     } else if can_split {
                         let sk = TARGET_SPLIT_K_WGS.div_ceil(narrow_base).clamp(1, max_sk);
-                        (&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS, sk)
+                        (&self.core.gemm_pipeline, GEMM_ROWS, GEMM_K_TOKENS, sk)
+                    } else if use_wide && wide_base >= MIN_WORKGROUPS {
+                        (
+                            &self.core.gemm_wide_pipeline,
+                            GEMM_WIDE_ROWS,
+                            GEMM_K_TOKENS,
+                            1u32,
+                        )
                     } else {
-                        (&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS, 1u32)
+                        (&self.core.gemm_pipeline, GEMM_ROWS, GEMM_K_TOKENS, 1u32)
                     };
 
                 self.dispatch_gemm(

@@ -8,7 +8,9 @@ use super::backend::WgpuBackend;
 use super::device::{storage_buffer, OpParams, WgpuCore};
 use super::linear::WgpuLinear;
 use crate::backend::cpu;
-use crate::backend::quant::{dot_activated, quantize_activation};
+use crate::backend::quant::{
+    dot_activated, quantize_activation, Q8_0Block, QuantActivation,
+};
 use crate::backend::{Backend, CpuBackend};
 use crate::model::HunyuanDense;
 
@@ -689,15 +691,25 @@ fn forward_chunk_matches_cpu() {
 #[ignore = "requires a local GGUF and a wgpu adapter"]
 fn q8_gemm_matches_cpu() {
     let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q8_0.gguf").unwrap();
+    // tokens=2 低于 GEMM_MIN_TOKENS：覆盖 decode 回退路径。
     for (name, tensor) in [
         ("attn_q", &model.layers[0].q),
         ("ffn_gate", &model.layers[0].gate),
         ("ffn_down", &model.layers[0].down),
         ("token_embd", &model.token_embd),
     ] {
-        q8_gemm_case(&model, name, tensor);
+        q8_gemm_case(&model, name, tensor, 2, 32);
     }
     q8_gemm_fused_case(&model);
+    // tokens=70：非 64 倍数，第二个 token tile 只有 6 个有效 token；
+    // attn_q / ffn_down 走 narrow + Split-K，ffn_gate 走 wide 128x64。
+    for (name, tensor) in [
+        ("attn_q", &model.layers[0].q),
+        ("ffn_gate", &model.layers[0].gate),
+        ("ffn_down", &model.layers[0].down),
+    ] {
+        q8_gemm_case(&model, name, tensor, 70, 128);
+    }
 }
 
 fn q8_gemm_fused_case(model: &HunyuanDense) {
@@ -761,10 +773,89 @@ fn q8_gemm_fused_case(model: &HunyuanDense) {
     );
 }
 
-fn q8_gemm_case(model: &HunyuanDense, name: &str, tensor: &crate::model::QuantTensor) {
-    // 模拟后端真实配置：buffer 按 chunk=32 分配，但只 record 少量 token
-    let buffer_tokens = 32usize;
-    let tokens = 2usize;
+/// 用 GPU 自己的激活量化结果构造 Q8_0 参考：把 activation kernel 在同一输入上
+/// 单独跑一遍并读回打包 block（d 的位型 + int8 qs）。这样参考与 GEMM 实际消费的
+/// 量化激活逐位一致，1e-3 容差只反映 GEMM 自身的浮点求和顺序噪声；若用 CPU
+/// 量化做参考，SPIR-V 除法 2.5 ulp 与 IEEE 的差异会在少数 token 上翻动 1 个 LSB，
+/// 单个翻转就能造成 ~3e-2 的输出差（HY_NO_GEMM=1 的 decode 路径同样复现，与
+/// GEMM 无关）。
+fn q8_gpu_activation(
+    core: &Arc<WgpuCore>,
+    input: &Buffer,
+    cols: usize,
+    tokens: usize,
+) -> Vec<Vec<Q8_0Block>> {
+    let blocks = cols / 32;
+    let words = blocks * 12 * tokens;
+    let output_buffer =
+        storage_buffer(&core.device, "q8-act-gemm-ref", words * 4, BufferUsages::COPY_SRC);
+    let params = core.device.create_buffer(&BufferDescriptor {
+        label: Some("q8-act-gemm-ref-params"),
+        size: 8,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    core.queue
+        .write_buffer(&params, 0, bytemuck::cast_slice(&[cols as u32, 32u32]));
+    let bind_group = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("q8-act-gemm-ref-bind"),
+        layout: &core.activation_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: input.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: output_buffer.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = core.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(
+            core.activation_pipelines
+                .get(&crate::gguf::QuantType::Q8_0)
+                .unwrap(),
+        );
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(blocks as u32, tokens as u32, 1);
+    }
+    core.queue.submit([encoder.finish()]);
+    let gpu = read_u32(core, &output_buffer, words);
+    let mut per_token = Vec::with_capacity(tokens);
+    for t in 0..tokens {
+        let mut token_blocks = Vec::with_capacity(blocks);
+        for block in 0..blocks {
+            let base = (t * blocks + block) * 12;
+            let mut qs = [0i8; 32];
+            for lane in 0..32 {
+                let word = gpu[base + 4 + lane / 4];
+                qs[lane] = (((word >> ((lane % 4) * 8)) & 0xff) as u8) as i8;
+            }
+            token_blocks.push(Q8_0Block {
+                d: f32::from_bits(gpu[base]),
+                qs,
+            });
+        }
+        per_token.push(token_blocks);
+    }
+    per_token
+}
+
+fn q8_gemm_case(
+    model: &HunyuanDense,
+    name: &str,
+    tensor: &crate::model::QuantTensor,
+    tokens: usize,
+    buffer_tokens: usize,
+) {
+    // 模拟后端真实配置：buffer 按 chunk 分配，但只 record 少量 token
     let rows = tensor.rows();
     let cols = tensor.cols();
 
@@ -797,11 +888,13 @@ fn q8_gemm_case(model: &HunyuanDense, name: &str, tensor: &crate::model::QuantTe
     }
     core.queue.submit([encoder.finish()]);
     let actual = read_f32(&core, &output_buffer);
+    // 参考用 GPU 自己的量化激活（逐位一致），否则量化 LSB 差异会淹没 1e-3 容差。
+    let gpu_blocks = q8_gpu_activation(&core, &input_buffer, cols, tokens);
     let mut worst = (0.0f32, 0usize, 0usize);
     let mut per_token = vec![0.0f32; tokens];
     for t in 0..tokens {
         let token_input = &flat[t * cols..(t + 1) * cols];
-        let activation = quantize_activation(token_input, tensor.quant()).unwrap();
+        let activation = QuantActivation::Q8_0(gpu_blocks[t].clone());
         for row in 0..rows {
             let expected = dot_activated(
                 tensor.quant(),
@@ -818,10 +911,16 @@ fn q8_gemm_case(model: &HunyuanDense, name: &str, tensor: &crate::model::QuantTe
         }
     }
     println!(
-        "gemm {name} {}x{} worst={:.6} at token={} row={} per_token={:?}",
-        rows, cols, worst.0, worst.1, worst.2, per_token
+        "gemm {name} {}x{} tokens={tokens} worst={:.6} at token={} row={} per_token[0..4]={:?}",
+        rows,
+        cols,
+        worst.0,
+        worst.1,
+        worst.2,
+        &per_token[..per_token.len().min(4)]
     );
-    // token 0 的输入刻意含 .5 边界，量化噪声在 1e-3 级；token>=1 必须几乎逐位一致。
+    // token 0 的输入刻意含 .5 边界；GPU 逐位参考下它也应几乎一致，但仍豁免以
+    // 保留旧语义。token>=1 必须几乎逐位一致（只剩 GEMM 求和顺序噪声）。
     assert!(
         per_token[1..].iter().all(|diff| *diff < 1e-3),
         "{name} per_token={per_token:?}"
@@ -1369,7 +1468,7 @@ fn shader_tiles_match_rust() {
 
     let gemm = super::super::wgpu_shader::gemm_shader_source();
     assert_eq!(wgsl_const(&gemm, "GEMM_BM"), super::tiles::GEMM_ROWS);
-    assert_eq!(wgsl_const(&gemm, "GEMM_BT"), super::tiles::GEMM_TOKENS);
+    assert_eq!(wgsl_const(&gemm, "GEMM_BT"), super::tiles::GEMM_K_TOKENS);
 
     for (name, k_quant) in [
         ("iq2s", crate::gguf::QuantType::IQ2_S),
@@ -1406,9 +1505,10 @@ fn shader_tiles_match_rust() {
         );
     }
 
+    // Q8_0 与 K 量化共用 BT=64 的协同装填分块；宽版只是行块翻倍（128 行）。
     let wide = super::super::wgpu_shader::gemm_wide_shader_source();
     assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
-    assert_eq!(wgsl_const(&wide, "GEMM_BT"), super::tiles::GEMM_TOKENS);
+    assert_eq!(wgsl_const(&wide, "GEMM_BT"), super::tiles::GEMM_K_TOKENS);
 }
 
 /// 覆盖 online softmax 的多 tile 路径（position > 64 会触发 rescale）。

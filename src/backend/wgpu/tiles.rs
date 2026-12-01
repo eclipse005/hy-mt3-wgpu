@@ -11,22 +11,28 @@ pub(super) const DECODE_ROWS_PER_WG: u32 = 8;
 pub(super) const DECODE_LANES_PER_ROW: u32 = 32;
 
 /// prefill GEMM：一个 workgroup 覆盖多少行 / 多少 token（shader 里是 `GEMM_BM` / `GEMM_BT`）。
+/// GEMM_ROWS 仍是窄版 `gemm_shader_source` 的 `GEMM_BM`；GEMM_TOKENS（BT=32 的旧
+/// 分块，已无 shader 对应）只剩派生用途：GEMM_TOKENS*2 = 64 是 allow_split_k 的
+/// token 门限，GEMM_TOKENS*4 = 128 是 backend 的 prefill CHUNK。
 pub(super) const GEMM_ROWS: u32 = 64;
 pub(super) const GEMM_TOKENS: u32 = 32;
 
-/// K 量化（Q4_K / Q6_K / IQ2_S / IQ3_S）共用 prefill GEMM 的行 / token 分块（shader 里
-/// 是 `gemm_q4k_shader_source` / `gemm_q6k_shader_source` / `gemm_iq2s_shader_source` /
-/// `gemm_iq3s_shader_source` 的 `GEMM_BM` / `GEMM_BT`）：BT=64 让 256 线程的协同装填
-/// 恰好每线程 1 个 vec4。
+/// 共享内存协同装填 GEMM（Q8_0 / Q4_K / Q6_K / IQ2_S / IQ3_S）统一用 BM=64 x
+/// BT=64（shader 里是 `gemm_shader_source` / `gemm_q4k_shader_source` /
+/// `gemm_q6k_shader_source` / `gemm_iq2s_shader_source` / `gemm_iq3s_shader_source`
+/// 的 `GEMM_BM` / `GEMM_BT`）：BT=64 让 256 线程的协同装填恰好每线程 1 个 vec4，
+/// 且 121~128 token 的 prefill 只做 2 次全量 VRAM 权重扫描（BT=32 要 4 次）。
 pub(super) const GEMM_K_ROWS: u32 = 64;
 pub(super) const GEMM_K_TOKENS: u32 = 64;
 
-/// K 量化 GEMM 的最低 token 数：BT=64 kernel（Q4_K / Q6_K / IQ2_S / IQ3_S）每个
-/// 64 行 tile 的协同装填与解包成本和 token 数基本无关（无效 token 列照样参与计算），
-/// prefill 128-token 分块剩下的 2~7 个尾 token 走 decode kernel（按 token 线性扩展）反而更快。
+/// BT=64 共享内存 GEMM（Q8_0 与 K 量化）的最低 token 数：每个 64-token tile 的
+/// 协同装填与 barrier 成本和有效 token 数基本无关（无效 token 列照样参与计算），
+/// prefill 128-token 分块剩下的 2~7 个尾 token 走 decode kernel（按 token 线性扩展）
+/// 反而更快。
 pub(super) const GEMM_MIN_TOKENS: u32 = 8;
 
-/// 宽变体 GEMM 的行数（shader 里是 `GEMM_BM`）。
+/// 宽变体 GEMM 的行数（shader 里是 `gemm_wide_shader_source` 的 `GEMM_BM`；
+/// token 分块同样是 GEMM_K_TOKENS）。
 pub(super) const GEMM_WIDE_ROWS: u32 = 128;
 
 /// 期望至少凑出这么多 workgroup 才值得用大行块，
