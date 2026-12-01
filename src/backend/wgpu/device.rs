@@ -91,7 +91,8 @@ pub(super) struct WgpuCore {
     pub(super) queue: Queue,
     pub(super) linear_layout: BindGroupLayout,
     pub(super) linear_pipelines: HashMap<QuantType, ComputePipeline>,
-    pub(super) gemm_pipeline: ComputePipeline,
+    /// 只有 Q8_0 GEMM 需要 dp4a；设备不支持时为 None，所有 token 数都走标量 kernel。
+    pub(super) gemm_pipeline: Option<ComputePipeline>,
     pub(super) gemm_wide_pipeline: ComputePipeline,
     pub(super) activation_layout: BindGroupLayout,
     pub(super) activation_pipelines: HashMap<QuantType, ComputePipeline>,
@@ -140,14 +141,37 @@ impl WgpuCore {
             required_features |=
                 wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
         }
+        // Limits::default() 只是 WebGPU 保证下限（单 binding 128 MiB / 单 buffer 256 MiB /
+        // 每 WG 256 线程 / 16 KiB shared / 无 push constant）。按适配器实际上限申请，
+        // 否则量化权重必须切成 64 MiB 的小 buffer，而每个 linear 还要多出一次 dispatch。
+        let adapter_limits = adapter.limits();
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: adapter_limits
+                .max_storage_buffer_binding_size
+                .min(1024 * 1024 * 1024),
+            max_buffer_size: adapter_limits.max_buffer_size.min(1024 * 1024 * 1024),
+            max_immediate_size: adapter_limits.max_immediate_size.min(128),
+            max_compute_invocations_per_workgroup: adapter_limits
+                .max_compute_invocations_per_workgroup
+                .min(1024),
+            max_compute_workgroup_size_x: adapter_limits.max_compute_workgroup_size_x.min(1024),
+            max_compute_workgroup_storage_size: adapter_limits
+                .max_compute_workgroup_storage_size
+                .min(48 * 1024),
+            // 大词表张量一次 dispatch 的行数可能超过 WebGPU 保证的 65535，
+            // 所以要按适配器实际能力申请；真要拿不到，下面的分块会兜住。
+            max_compute_workgroups_per_dimension: adapter_limits
+                .max_compute_workgroups_per_dimension,
+            ..wgpu::Limits::default()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             label: Some("hy-mt3-wgpu"),
             required_features,
-            required_limits: wgpu::Limits::default(),
+            required_limits: limits,
             ..Default::default()
         }))?;
         device.on_uncaptured_error(Arc::new(|error| {
-            eprintln!("wgpu uncaptured error: {error}")
+            eprintln!("wgpu uncaptured error: {error:?}")
         }));
 
         let linear_layout = storage_layout(&device, "hy-mt3-linear-layout", 5, &[3]);
@@ -157,6 +181,8 @@ impl WgpuCore {
             immediate_size: 0,
         });
         let mut linear_pipelines = HashMap::new();
+        // HY_NO_DP4A=1 强制走标量回退，用来验证不支持整数点积的设备上的路径。
+        let mut dot_product = std::env::var_os("HY_NO_DP4A").is_none();
         for quant in [
             QuantType::F32,
             QuantType::F16,
@@ -166,39 +192,46 @@ impl WgpuCore {
             QuantType::IQ2_S,
             QuantType::IQ3_S,
         ] {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("hy-mt3-linear-shader"),
-                source: ShaderSource::Wgsl(wgpu_shader::shader_source(quant).into()),
-            });
-            let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some("hy-mt3-linear-pipeline"),
-                layout: Some(&linear_pipeline_layout),
-                module: &module,
-                entry_point: Some(wgpu_shader::entry_point(quant)),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    zero_initialize_workgroup_memory: false,
-                    ..Default::default()
-                },
-                cache: None,
-            });
-            linear_pipelines.insert(quant, pipeline);
+            let entry = wgpu_shader::entry_point(quant);
+            let mut built = if dot_product || quant != QuantType::Q8_0 {
+                try_pipeline(
+                    &device,
+                    &linear_pipeline_layout,
+                    "hy-mt3-linear-pipeline",
+                    &wgpu_shader::shader_source(quant),
+                    entry,
+                )
+            } else {
+                None
+            };
+            if built.is_none() && quant == QuantType::Q8_0 {
+                // 这块设备编不了 dot4I8Packed：退回标量点积，禁用 GEMM。
+                dot_product = false;
+                built = try_pipeline(
+                    &device,
+                    &linear_pipeline_layout,
+                    "hy-mt3-linear-pipeline-fallback",
+                    &wgpu_shader::q8_0_scalar_shader(),
+                    entry,
+                );
+            }
+            linear_pipelines.insert(
+                quant,
+                built.with_context(|| format!("no usable {quant} linear kernel"))?,
+            );
         }
 
-        let gemm_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("hy-mt3-gemm-shader"),
-            source: ShaderSource::Wgsl(wgpu_shader::gemm_shader_source().into()),
-        });
-        let gemm_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-            label: Some("hy-mt3-gemm-pipeline"),
-            layout: Some(&linear_pipeline_layout),
-            module: &gemm_module,
-            entry_point: Some("linear_q8_gemm"),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: false,
-                ..Default::default()
-            },
-            cache: None,
-        });
+        let gemm_pipeline = if dot_product {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-gemm-pipeline",
+                &wgpu_shader::gemm_shader_source(),
+                "linear_q8_gemm",
+            )
+        } else {
+            None
+        };
 
         let gemm_wide_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hy-mt3-gemm-wide-shader"),
@@ -495,6 +528,41 @@ pub(super) fn storage_layout(
         label: Some(label),
         entries: &entries,
     })
+}
+
+/// 试着把一个 compute pipeline 真的建出来。设备/驱动不支持某个扩展时，wgpu 只在
+/// 验证阶段报错，所以用 error scope 捕获，失败就返回 None 让调用方回退。
+fn try_pipeline(
+    device: &Device,
+    layout: &wgpu::PipelineLayout,
+    label: &str,
+    source: &str,
+    entry: &str,
+) -> Option<ComputePipeline> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: ShaderSource::Wgsl(source.to_string().into()),
+    });
+    let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        module: &module,
+        entry_point: Some(entry),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        },
+        cache: None,
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    match pollster::block_on(scope.pop()) {
+        Some(error) => {
+            eprintln!("hy-mt3: {label} unavailable on this device ({error}); using fallback");
+            None
+        }
+        None => Some(pipeline),
+    }
 }
 
 pub(super) fn storage_buffer(

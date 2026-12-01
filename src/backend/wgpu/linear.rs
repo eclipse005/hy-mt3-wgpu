@@ -12,13 +12,33 @@ use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
 use crate::model::{HunyuanDense, QuantTensor};
 
-const MAX_WEIGHT_CHUNK: usize = 64 * 1024 * 1024;
-const Q8_ROWS_PER_WG: u32 = 8;
-const GEMM_BM: u32 = 64;
-const GEMM_WIDE_BM: u32 = 128;
-const GEMM_BT: u32 = 32;
-/// 行数达到这个量级才用 BM=128 的宽变体，否则 workgroup 数太少撑不满 GPU。
-const GEMM_WIDE_MIN_ROWS: usize = 4096;
+/// 单个权重 buffer 的上限，取设备实际上限（现在会到 1 GiB），
+/// 这样 1.8B/7B 的每个张量都只占一个 buffer，不再有多余的 chunk dispatch。
+/// 单个权重 buffer 的字节上限，取设备实际上限（不再写死 64 MiB）。
+fn max_weight_chunk(core: &WgpuCore) -> usize {
+    let limits = core.device.limits();
+    limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size) as usize
+}
+
+/// 每个 buffer 最多容纳多少行：既受 buffer 字节上限，也受单维 dispatch 的
+/// workgroup 上限约束（generic kernel 每个 workgroup 一行）。
+fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> usize {
+    let groups = core.device.limits().max_compute_workgroups_per_dimension as usize;
+    // 单维 dispatch 上限决定了每个 buffer 能放多少行：
+    // generic kernel 一行一个 workgroup，Q8_0 的 decode kernel 一个 workgroup 八行。
+    let rows_per_group = if quant == QuantType::Q8_0 {
+        DECODE_ROWS_PER_WG as usize
+    } else {
+        1
+    };
+    let by_dispatch = groups.saturating_mul(rows_per_group.max(1)).max(1);
+    (max_weight_chunk(core) / row_bytes.max(1))
+        .max(1)
+        .min(by_dispatch)
+}
+use super::tiles::{DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MIN_WORKGROUPS};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -129,7 +149,7 @@ impl WgpuLinear {
         } else {
             row_bytes
         };
-        let rows_per_chunk = (MAX_WEIGHT_CHUNK / gpu_row_bytes).max(1).min(rows);
+        let rows_per_chunk = max_rows_per_chunk(&core, quant, gpu_row_bytes).min(rows);
         let activation_len = wgpu_activation::activation_words(quant, cols);
         let activation = storage_buffer(
             &core.device,
@@ -264,21 +284,27 @@ impl WgpuLinear {
         pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
         let gemm = tokens > 1
             && self.quant == QuantType::Q8_0
+            && self.core.gemm_pipeline.is_some()
             && std::env::var_os("HY_NO_GEMM").is_none();
         for chunk in &self.chunks {
             pass.set_bind_group(0, &chunk.bind_group, &[]);
-            if gemm && chunk.rows >= GEMM_WIDE_MIN_ROWS {
+            // 大行块只有在仍然凑得出足够 workgroup 时才用；与具体 GPU 的 SM 数无关，
+            // 只看「并发单元够不够铺满一波」这个下界。
+            let wide = gemm
+                && (chunk.rows as u32).div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_TOKENS)
+                    >= MIN_WORKGROUPS;
+            if wide {
                 pass.set_pipeline(&self.core.gemm_wide_pipeline);
                 pass.dispatch_workgroups(
-                    (chunk.rows as u32).div_ceil(GEMM_WIDE_BM),
-                    tokens.div_ceil(GEMM_BT),
+                    (chunk.rows as u32).div_ceil(GEMM_WIDE_ROWS),
+                    tokens.div_ceil(GEMM_TOKENS),
                     1,
                 );
             } else if gemm {
-                pass.set_pipeline(&self.core.gemm_pipeline);
+                pass.set_pipeline(self.core.gemm_pipeline.as_ref().expect("gemm pipeline"));
                 pass.dispatch_workgroups(
-                    (chunk.rows as u32).div_ceil(GEMM_BM),
-                    tokens.div_ceil(GEMM_BT),
+                    (chunk.rows as u32).div_ceil(GEMM_ROWS),
+                    tokens.div_ceil(GEMM_TOKENS),
                     1,
                 );
             } else {
@@ -289,7 +315,7 @@ impl WgpuLinear {
                         .expect("linear pipeline"),
                 );
                 let groups = if chunk.quant == QuantType::Q8_0 {
-                    (chunk.rows as u32).div_ceil(Q8_ROWS_PER_WG)
+                    (chunk.rows as u32).div_ceil(DECODE_ROWS_PER_WG)
                 } else {
                     chunk.rows as u32
                 };

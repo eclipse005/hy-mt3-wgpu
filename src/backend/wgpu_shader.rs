@@ -290,6 +290,30 @@ fn linear_q8_dp4a(
     .to_owned()
 }
 
+/// `dot4I8Packed` 需要 Vulkan 的 integer dot product 扩展。wgpu 30 既没有对应的
+/// feature flag，也查不到适配器能力，所以调用方只能「试着建 pipeline、失败就用
+/// 这个标量回退」。两者结构完全一致，只有点积函数不同。
+pub fn q8_0_scalar_shader() -> String {
+    format!(
+        "{}
+{}",
+        q8_0_dp4a_shader().replace("dot4I8Packed(", "dot4("),
+        r#"
+fn dot4(w: u32, x: u32) -> i32 {
+    var acc = 0;
+    for (var k = 0u; k < 4u; k++) {
+        let shift = k * 8u;
+        let wb = (w >> shift) & 0xffu;
+        let xb = (x >> shift) & 0xffu;
+        acc += select(i32(wb), i32(wb) - 256, wb >= 128u)
+             * select(i32(xb), i32(xb) - 256, xb >= 128u);
+    }
+    return acc;
+}
+"#
+    )
+}
+
 pub fn gemm_shader_source() -> String {
     q8_0_gemm_shader()
 }

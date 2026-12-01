@@ -9,8 +9,9 @@ use super::linear::WgpuLinear;
 use crate::backend::Backend;
 use crate::model::HunyuanDense;
 
-/// 一次 forward_chunk 最多处理的 token 数。
-pub(super) const CHUNK: usize = 32;
+/// 一次 forward_chunk 最多处理的 token 数：与 prefill GEMM 的 token tile 一致，
+/// 这样一块正好一次 dispatch，不需要在 kernel 里再切 token。
+pub(super) const CHUNK: usize = super::tiles::GEMM_TOKENS as usize;
 
 struct GpuLayer {
     qkv: WgpuLinear,
