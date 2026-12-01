@@ -107,8 +107,10 @@ const Q8_GEMM: &str = r#"
     ) {
         let row_slot = lid / 8u;
         let token_slot = lid % 8u;
-        let row0 = group.x * GEMM_BM + row_slot * 4u;
-        let token0 = group.y * GEMM_BT + token_slot * 4u;
+        // token tile 走 x、行块走 y：同一行块的多个 token tile 在 dispatch 顺序上相邻，
+        // 权重复用能落在 L2 里（x 是变化最快的维度）。
+        let row0 = group.y * GEMM_BM + row_slot * 4u;
+        let token0 = group.x * GEMM_BT + token_slot * 4u;
         let np = (params.cols / 32u + 1u) / 2u;
         let last_row = params.rows - 1u;
         let last_token = params.tokens - 1u;
@@ -208,8 +210,8 @@ const Q8_GEMM_WIDE: &str = r#"
     ) {
         let row_slot = lid / 8u;
         let token_slot = lid % 8u;
-        let row0 = group.x * GEMM_BM + row_slot * 8u;
-        let token0 = group.y * GEMM_BT + token_slot * 4u;
+        let row0 = group.y * GEMM_BM + row_slot * 8u;
+        let token0 = group.x * GEMM_BT + token_slot * 4u;
         let np = (params.cols / 32u + 1u) / 2u;
         let last_row = params.rows - 1u;
         let last_token = params.tokens - 1u;

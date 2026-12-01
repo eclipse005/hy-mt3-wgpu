@@ -368,8 +368,8 @@ impl WgpuLinear {
                 Some((pipeline, row_tile, token_tile)) => {
                     pass.set_pipeline(pipeline.as_ref().expect("gemm pipeline"));
                     pass.dispatch_workgroups(
-                        rows.div_ceil(row_tile),
                         tokens.div_ceil(token_tile),
+                        rows.div_ceil(row_tile),
                         1,
                     );
                 }

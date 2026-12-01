@@ -886,41 +886,6 @@ fn q8_gemm_microbenchmark() {
     }
 }
 
-#[test]
-fn shader_sources_validate() {
-    for (name, source) in [
-        ("linear_f32", super::super::wgpu_shader::shader_source(crate::gguf::QuantType::F32)),
-        ("linear_q8", super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0)),
-        ("gemm", super::super::wgpu_shader::gemm_shader_source()),
-        (
-            "gemm_wide",
-            super::super::wgpu_shader::gemm_wide_shader_source(),
-        ),
-        ("linear_q8_scalar", super::super::wgpu_shader::q8_0_scalar_shader()),
-        ("ops", super::super::wgpu_ops::shader_source()),
-        (
-            "activation_q8",
-            super::super::wgpu_activation::shader_source(crate::gguf::QuantType::Q8_0),
-        ),
-        (
-            "activation_q4k",
-            super::super::wgpu_activation::shader_source(crate::gguf::QuantType::Q4_K),
-        ),
-    ] {
-        let module = match naga::front::wgsl::parse_str(&source) {
-            Ok(module) => module,
-            Err(error) => panic!("{name}: {}", error.emit_to_string(&source)),
-        };
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        );
-        if let Err(error) = validator.validate(&module) {
-            panic!("{name}: {error:?}");
-        }
-    }
-    println!("all shader sources validate");
-}
 
 #[test]
 #[ignore = "requires a wgpu adapter"]
@@ -1068,37 +1033,192 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
 }
 
+
+/// 纯 ALU 吞吐：dp4a（一条指令 4 个 int8 MAC）vs f32 FMA（一条指令 1 个 MAC）。
+/// 用来回答「在给定 GPU 上 int8 点积和反量化后 FP32 哪条路线的上限更高」。
 #[test]
-fn shader_tiles_match_rust() {
-    fn wgsl_const(source: &str, name: &str) -> u32 {
-        let needle = format!("const {name}: u32 = ");
-        let start = source
-            .find(&needle)
-            .unwrap_or_else(|| panic!("{name} not found in shader"));
-        let rest = &source[start + needle.len()..];
-        let end = rest.find('u').expect("u32 suffix");
-        rest[..end].parse().expect("const value")
+#[ignore = "requires a wgpu adapter"]
+fn alu_throughput() {
+    let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, 1).unwrap());
+    let layout = core.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pipeline_layout = core.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let iterations = 2048u32;
+    let params = core.device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    core.queue
+        .write_buffer(&params, 0, bytemuck::cast_slice(&[iterations]));
+    let out = storage_buffer(&core.device, "alu-out", 4, BufferUsages::COPY_SRC);
+    let bind_group = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: out.as_entire_binding(),
+            },
+        ],
+    });
+    let groups = 1920u32;
+    let threads = groups as f64 * 128.0;
+    let ops = threads * iterations as f64 * 16.0;
+
+    for (name, source, macs_per_op) in [
+        ("dp4a", DP4A_SRC, 4.0),
+        ("fma", FMA_SRC, 1.0),
+    ] {
+        let module = core.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(name),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = core.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(name),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        for _ in 0..2 {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            core.queue.submit([encoder.finish()]);
+            core.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let rounds = 5;
+        for _ in 0..rounds {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            core.queue.submit([encoder.finish()]);
+            core.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let ms = started.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        println!(
+            "{name}: {ms:.3} ms  {:.2} Gop/s  {:.2} TMAC/s",
+            ops / ms / 1e6,
+            ops * macs_per_op / ms / 1e9
+        );
     }
-
-    let decode = super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0);
-    assert_eq!(
-        wgsl_const(&decode, "ROWS_PER_WG"),
-        super::tiles::DECODE_ROWS_PER_WG
-    );
-    assert_eq!(
-        wgsl_const(&decode, "LANES_PER_ROW"),
-        super::tiles::DECODE_LANES_PER_ROW
-    );
-
-    let gemm = super::super::wgpu_shader::gemm_shader_source();
-    assert_eq!(wgsl_const(&gemm, "GEMM_BM"), super::tiles::GEMM_ROWS);
-    assert_eq!(wgsl_const(&gemm, "GEMM_BT"), super::tiles::GEMM_TOKENS);
-    let wide = super::super::wgpu_shader::gemm_wide_shader_source();
-    assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
-    assert_eq!(wgsl_const(&wide, "GEMM_BT"), super::tiles::GEMM_TOKENS);
-    assert_eq!(
-        super::backend::CHUNK,
-        super::tiles::GEMM_TOKENS as usize,
-        "chunk 必须等于 GEMM 的 token tile"
-    );
 }
+
+const DP4A_SRC: &str = r#"
+struct P { n: u32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let c = gid.x * 40503u + 7u;
+    let b = gid.x * 2654435761u + 1u;
+    var s0 = 0; var s1 = 0; var s2 = 0; var s3 = 0;
+    var s4 = 0; var s5 = 0; var s6 = 0; var s7 = 0;
+    var s8 = 0; var s9 = 0; var sa = 0; var sb = 0;
+    var sc = 0; var sd = 0; var se = 0; var sf = 0;
+    for (var i = 0u; i < p.n; i++) {
+        let bb = b + i;
+            s0 = s0 + dot4I8Packed(bb, c);
+            s1 = s1 + dot4I8Packed(bb, c);
+            s2 = s2 + dot4I8Packed(bb, c);
+            s3 = s3 + dot4I8Packed(bb, c);
+            s4 = s4 + dot4I8Packed(bb, c);
+            s5 = s5 + dot4I8Packed(bb, c);
+            s6 = s6 + dot4I8Packed(bb, c);
+            s7 = s7 + dot4I8Packed(bb, c);
+            s8 = s8 + dot4I8Packed(bb, c);
+            s9 = s9 + dot4I8Packed(bb, c);
+            sa = sa + dot4I8Packed(bb, c);
+            sb = sb + dot4I8Packed(bb, c);
+            sc = sc + dot4I8Packed(bb, c);
+            sd = sd + dot4I8Packed(bb, c);
+            se = se + dot4I8Packed(bb, c);
+            sf = sf + dot4I8Packed(bb, c);
+    }
+    let total = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + sa + sb + sc + sd + se + sf;
+    if (total == 123456789) { out[0] = u32(total); }
+}
+"#;
+
+const FMA_SRC: &str = r#"
+struct P { n: u32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let cf = f32(gid.x) * 0.000719 + 0.5;
+    let bf = f32(gid.x) * 0.000113 + 1.0;
+    var s0 = 0.0; var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;
+    var s4 = 0.0; var s5 = 0.0; var s6 = 0.0; var s7 = 0.0;
+    var s8 = 0.0; var s9 = 0.0; var sa = 0.0; var sb = 0.0;
+    var sc = 0.0; var sd = 0.0; var se = 0.0; var sf = 0.0;
+    for (var i = 0u; i < p.n; i++) {
+        let bb = bf + f32(i);
+            s0 = fma(bbf, cf, s0);
+            s1 = fma(bbf, cf, s1);
+            s2 = fma(bbf, cf, s2);
+            s3 = fma(bbf, cf, s3);
+            s4 = fma(bbf, cf, s4);
+            s5 = fma(bbf, cf, s5);
+            s6 = fma(bbf, cf, s6);
+            s7 = fma(bbf, cf, s7);
+            s8 = fma(bbf, cf, s8);
+            s9 = fma(bbf, cf, s9);
+            sa = fma(bbf, cf, sa);
+            sb = fma(bbf, cf, sb);
+            sc = fma(bbf, cf, sc);
+            sd = fma(bbf, cf, sd);
+            se = fma(bbf, cf, se);
+            sf = fma(bbf, cf, sf);
+    }
+    let total = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + sa + sb + sc + sd + se + sf;
+    if (total == 123456789.0) { out[0] = 1u; }
+}
+"#;

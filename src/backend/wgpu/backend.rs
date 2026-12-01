@@ -11,7 +11,9 @@ use crate::model::HunyuanDense;
 
 /// 一次 forward_chunk 最多处理的 token 数：与 prefill GEMM 的 token tile 一致，
 /// 这样一块正好一次 dispatch，不需要在 kernel 里再切 token。
-pub(super) const CHUNK: usize = super::tiles::GEMM_TOKENS as usize;
+/// 一次 forward_chunk 最多处理的 token 数。等于 4 个 GEMM token tile：
+/// 每多一点都要重读全部权重，所以块越大越省带宽（L2 还能接住同一行块的重读）。
+pub(super) const CHUNK: usize = (super::tiles::GEMM_TOKENS as usize) * 4;
 
 struct GpuLayer {
     qkv: WgpuLinear,
