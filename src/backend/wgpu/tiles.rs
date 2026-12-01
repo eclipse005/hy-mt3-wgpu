@@ -14,6 +14,11 @@ pub(super) const DECODE_LANES_PER_ROW: u32 = 32;
 pub(super) const GEMM_ROWS: u32 = 64;
 pub(super) const GEMM_TOKENS: u32 = 32;
 
+/// Q6_K 专用 prefill GEMM 的行 / token 分块（shader 里是 `gemm_q6k_shader_source` 的
+/// `GEMM_BM` / `GEMM_BT`）：BT=64 让 256 线程的协同装填恰好每线程 1 个 vec4。
+pub(super) const GEMM_Q6K_ROWS: u32 = 64;
+pub(super) const GEMM_Q6K_TOKENS: u32 = 64;
+
 /// 宽变体 GEMM 的行数（shader 里是 `GEMM_BM`）。
 pub(super) const GEMM_WIDE_ROWS: u32 = 128;
 

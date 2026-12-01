@@ -9,8 +9,8 @@ use wgpu::{
 
 use super::device::{storage_buffer, WgpuCore};
 use super::tiles::{
-    DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT,
-    MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
+    DECODE_ROWS_PER_WG, GEMM_Q6K_ROWS, GEMM_Q6K_TOKENS, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS,
+    MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
 };
 use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
@@ -682,7 +682,12 @@ impl LinearGroup {
                     && chunk.split_bind_group.is_some()
                     && self.split_reduce.is_some()
                     && max_sk > 1;
-                let base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_TOKENS);
+                let (row_tile, token_tile) = if q6k_gemm {
+                    (GEMM_Q6K_ROWS, GEMM_Q6K_TOKENS)
+                } else {
+                    (GEMM_ROWS, GEMM_TOKENS)
+                };
+                let base = rows.div_ceil(row_tile) * tokens.div_ceil(token_tile);
                 let split_k = if can_split && base < TARGET_SPLIT_K_WGS {
                     TARGET_SPLIT_K_WGS.div_ceil(base).clamp(1, max_sk)
                 } else {
@@ -714,8 +719,8 @@ impl LinearGroup {
                     chunk,
                     &mut params,
                     pipeline,
-                    GEMM_ROWS,
-                    GEMM_TOKENS,
+                    row_tile,
+                    token_tile,
                     tokens,
                     rows,
                     split_k,
