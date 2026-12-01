@@ -1,6 +1,6 @@
 # Hy-MT3-WGPU 交接文档
 
-更新日期：2026-07-16　当前版本：`0.1.3`　最后提交：`5e5820f`
+更新日期：2026-12-01　当前版本：`0.1.3`　最后提交：`494ad79`
 
 把腾讯 Hy-MT3（GGUF，`hunyuan-dense` 架构）的推理移植为纯 Rust（无 Python / CUDA /
 llama.cpp 运行时依赖），后端双份：`cpu`（rayon）与 `wgpu`（Vulkan）。
@@ -104,23 +104,18 @@ target/release/gguf-inspect.exe D:/Hy-MT3/models/Hy-MT3-7B-IQ2.gguf
 
 ## 3. 当前实测数据
 
-### 3.1 吞吐（2026-07-16，本项目 `hy-mt3-bench --backend wgpu`，ctx 4096）
+### 3.1 吞吐（2026-12-01，`494ad79`，本项目 `hy-mt3-bench --backend wgpu`，ctx 4096）
 
-长 prompt（`--repeat 10`，`--max-tokens 64`）：
+长 prompt（`--repeat 10`，`--max-tokens 64`，暖缓存/热机稳态实测）：
 
-| 模型 | prompt token | prefill t/s | decode t/s | load ms | 峰值显存 |
+| 模型 | prompt token | prefill t/s | decode t/s | load ms | 较 `5e5820f` prefill 提升 |
 |---|---:|---:|---:|---:|---:|
-| 1.8B-Q8_0 | 121 | 1222.0 | 77.0 | 5905 | 2569 MiB |
-| 1.8B-Q4_K_M | 121 | 644.9 | 80.8 | 5422 | 1993 MiB |
-| 7B-IQ2 | 132 | 154.1 | 31.0 | 12266 | 5117 MiB |
-| 7B-Q4_K_M | 132 | 205.6 | 37.5 | 22363 | 6653 MiB |
+| 1.8B-Q8_0 | 121 | 1339.6 | 80.4 | 5090 | +9.6% |
+| 1.8B-Q4_K_M | 121 | 1272.1 | 86.8 | 4105 | +97.3%（热机 993 → 1272） |
+| 7B-Q4_K_M | 132 | 299.0 | 37.9 | 11080 | +45.4%（load −50.5%） |
+| 7B-IQ2 | 132 | 292.8 | 31.6 | 9317 | +90.0%（1.90×） |
 
-短 prompt（`--repeat 1`，即 33 token）：
-
-| 模型 | prefill t/s | decode t/s（生成 8 个） |
-|---|---:|---:|
-| 7B-IQ2 | 97.5 | 35.0 |
-| 7B-Q4_K_M | 107-131 | 50.6-52.4 |
+> 注：本机 P104-100 存在间歇性慢时钟态（冷机或系统抖动时单次 prefill 可能低 ~30-40%），上表为热机稳态值；显存相比 `5e5820f` 额外省去未使用的 `hy-mt3-attention-scores`（1.8B −12 MiB / 7B −58 MiB）。
 
 同机 llama.cpp（`llama-bench -ngl 99 -p 128 -n 64`，2026-07-16 重测）：
 
@@ -131,14 +126,14 @@ target/release/gguf-inspect.exe D:/Hy-MT3/models/Hy-MT3-7B-IQ2.gguf
 | 7B-Q4_K_M | 576.80 ± 0.59 | 31.87 ± 0.57 |
 | 7B-IQ2 | 560.61 ± 0.35 | 29.31 ± 0.01 |
 
-比值（本项目 / llama.cpp，注意本项目 prompt 是 121/132 token 而非 128）：
+比值（本项目 `494ad79` / llama.cpp，注意本项目 prompt 是 121/132 token 而非 128）：
 
 | 模型 | prefill | decode |
 |---|---:|---:|
-| 1.8B-Q8_0 | 0.57x | 1.23x |
-| 1.8B-Q4_K_M | 0.34x | 1.18x |
-| 7B-IQ2 | 0.27x | 1.06x |
-| 7B-Q4_K_M | 0.36x | 1.18x |
+| 1.8B-Q8_0 | 0.63x | 1.28x |
+| 1.8B-Q4_K_M | 0.67x | 1.27x |
+| 7B-Q4_K_M | 0.52x | 1.19x |
+| 7B-IQ2 | 0.52x | 1.08x |
 
 ### 3.2 显存（ctx 4096）
 
@@ -149,30 +144,35 @@ llama.cpp 用 `llama-server -c 4096 -ngl 99` 就绪后读一次：1.8B-Q8_0 = 22
 其余模型的 llama.cpp 显存读数在连续启动时被上一个进程未释放的显存污染
 （读到 7.9 GB 级别），**不可引用**，需要空卡重测。
 
-### 3.3 剖面（`HY_PROFILE=1` 原始输出）
+### 3.3 剖面（`HY_PROFILE=1` 原始输出，`494ad79`）
 
-1.8B-Q8_0、121 token chunk（一次 `forward_chunk`，128 token 满块附近）：
+1.8B-Q8_0、121 token（`repeat 10`）：
 
 ```text
-gate_up 33%  down 29%  qkv 11%  o 11%  kv(attention) 9%  其余 7%
+--- HY_PROFILE: token pass 86.650 ms (gaps 0.000 ms) ---
+   gate_up:   35.114 ms   40.5%  per_layer=1.097 ms
+      down:   20.679 ms   23.9%  per_layer=0.646 ms
+       qkv:   10.815 ms   12.5%  per_layer=0.338 ms
+         o:    7.856 ms    9.1%  per_layer=0.246 ms
+        kv:    6.313 ms    7.3%  per_layer=0.197 ms
 ```
 
-7B-IQ2、33 token（`repeat 1`）：
+7B-IQ2、128 token 首块（`repeat 10`，132 token 含 4 token 尾块总 `prompt_ms = 459.0 ms`）：
 
 ```text
---- HY_PROFILE: token pass 333.393 ms (gaps 0.000 ms) ---
-   gate_up:  173.585 ms   52.1%  per_layer=5.425 ms
-      down:   89.357 ms   26.8%  per_layer=2.792 ms
-       qkv:   35.641 ms   10.7%  per_layer=1.114 ms
-         o:   27.273 ms    8.2%  per_layer=0.852 ms
-        kv:    2.194 ms    0.7%  per_layer=0.069 ms
-    output:    1.937 ms    0.6%  per_layer=0.061 ms
-      silu:    0.871 ms    0.3%  per_layer=0.027 ms
-   res_ffn:    0.732 ms    0.2%  per_layer=0.023 ms
-  res_next:    0.725 ms    0.2%  per_layer=0.023 ms
-    rope_q:    0.676 ms    0.2%  per_layer=0.021 ms
-    rope_k:    0.361 ms    0.1%  per_layer=0.011 ms
- init_norm:    0.038 ms    0.0%  per_layer=0.001 ms
+--- HY_PROFILE: token pass 342.381 ms (gaps -0.000 ms) ---
+   gate_up:  165.659 ms   48.4%  per_layer=5.177 ms
+      down:   90.273 ms   26.4%  per_layer=2.821 ms
+       qkv:   38.541 ms   11.3%  per_layer=1.204 ms
+         o:   24.836 ms    7.3%  per_layer=0.776 ms
+        kv:   11.332 ms    3.3%  per_layer=0.354 ms
+      silu:    2.867 ms    0.8%  per_layer=0.090 ms
+   res_ffn:    2.165 ms    0.6%  per_layer=0.068 ms
+  res_next:    2.149 ms    0.6%  per_layer=0.067 ms
+    output:    1.944 ms    0.6%  per_layer=0.061 ms
+    rope_q:    1.862 ms    0.5%  per_layer=0.058 ms
+    rope_k:    0.690 ms    0.2%  per_layer=0.022 ms
+ init_norm:    0.063 ms    0.0%  per_layer=0.002 ms
 ```
 
 ---
@@ -206,6 +206,13 @@ src/sampler.rs     repetition penalty → top-k → top-p → temperature → sa
 
 - decode 走 `forward_token`（= `forward_chunk` 传 1 个 token）；prefill 走 `forward_chunk`，
   每次最多 `CHUNK = 4 × GEMM_TOKENS = 128` 个 token。
+- 所有 dp4a 格式（Q8_0 / Q4_K / Q6_K / IQ2_S / IQ3_S）的 prefill GEMM 均采用 256 线程、
+  `BT=64`（`GEMM_K_TOKENS=64`）、转置 `[v4][idx]` 步长 66/130 零冲突 `LDS.128` 协作共享内存分块，
+  配交错 token 映射（`lt_t = token_slot + t*16`）；`tokens < GEMM_MIN_TOKENS`（8）时回退
+  decode kernel 避免 64-token 尾块空转。
+- `attention` 按 token 数分流：`tokens == 1` 走原有 L2-hot `attention`，`tokens > 1` 走
+  `attention_prefill`（`BQ=16, BKV=32`，256 线程合并装载 K/V 复用于 16 个 query token）；
+  已移除未使用的全局 `scores` buffer。
 - 所有 per-token 张量是 `[tokens][stride]` 连续布局，算子用 `workgroup_id.y` 取 token
   （decode kernel 例外：一个 workgroup 一个 token，token 维走 grid.y）。
 - 每块一次 submit + 一次 logits 读回（只读最后一个 token 的 hidden 过 LM head）。
@@ -257,16 +264,17 @@ kernel 查到 4 字节打包网格值后，用 SWAR 的 `apply_signs4` 取负再
 单次 GPU 提交超过 Windows 的 2 秒 TDR 时限 → 设备丢失，进程打印
 `Error: wgpu device lost`。已处理的两处：
 
-1. **加载期上传按层切分**：`write_buffer` 只进 staging，真正上传统一发生在下一次
-   `submit`。原来整模型只在最后提交一次（7B 是 5.1 GB），必然超时；现在每层末尾
-   `submit([]) + poll`，拆成 32 份（`backend.rs` 的层循环内）。代价：7B 加载从 ~11 s
-   变成 12-22 s。
+1. **加载期上传按层切分并 1 层在途流水化**：`write_buffer` 只进 staging，真正上传统一发生在
+   下一次 `submit`。每层末尾先等上一次 `SubmissionIndex` 完成再 `submit([])` 本层
+   （`backend.rs`），配合 `rayon` 行级并行 `repack_*` 与单张量零拷贝借用（`linear.rs`），
+   既保持单次 submit 仅 1 层（不触发 Windows 2 秒 TDR），又将 CPU 重排与 PCIe 上传重叠，
+   7B-Q4_K_M 加载降至 ~11.1 s，7B-IQ2 降至 ~9.3 s。
 2. **非全快路径模型的 chunk 收窄到 16**：`backend.rs` 里 `all_fast` 判据逐层检查
    `q/k/v/o/gate/up/down` 是否都能走 dp4a kernel，任一张量走通用 kernel 就把
    `chunk_size()` 压到 16。判据必须看「模型里最慢的那张」，不能只看 `layers[0].q`
    （1.8B-Q4_K_M 的 attention 是 Q8_0，但 FFN 的 down 是 Q6_K）。
 
-7B 在 132 token 时 `prompt_ms ≈ 640-1000 ms`，留有余量但不算宽。
+7B 在 132 token 时 `prompt_ms ≈ 441-453 ms`，距离 Windows 2 秒 TDR 余量充裕。
 
 ### 5.2 显存
 
@@ -312,12 +320,14 @@ cargo test  --offline --lib                # 3 passed（shader naga 校验 / til
 cargo test --release --offline --lib backend::wgpu::tests::linear_matches_cpu_dequantized_reference -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::q8_gemm_matches_cpu            -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::k_quant_gemm_matches_cpu        -- --ignored --nocapture
+cargo test --release --offline --lib backend::wgpu::tests::iq_gemm_matches_cpu             -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::q8_0_activation_matches_cpu     -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::q8_k_activation_matches_cpu     -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::k_quant_repack_round_trip       -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::rope_norm_matches_cpu           -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::attention_matches_cpu           -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::attention_multi_tile_matches_cpu -- --ignored --nocapture
+cargo test --release --offline --lib backend::wgpu::tests::attention_prefill_matches_cpu   -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::forward_token_matches_cpu       -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::forward_chunk_matches_cpu       -- --ignored --nocapture
 cargo test --release --offline --test tokenizer_parity -- --ignored --nocapture
@@ -382,6 +392,14 @@ blk.2.ffn_down.weight IQ3_S max_diff=0.0000014305115
 ## 10. 最近提交
 
 ```text
+494ad79 perf: parallelize weight repacking with rayon, pipeline layer uploads, and fix Q8_K activation test
+eb52b70 perf: tiled FlashAttention prefill kernel (BQ=16, BKV=32) and remove dead score buffer
+7d3012d perf: bank-conflict-free LDS.128 transposed smem for Q8_0 narrow and wide GEMMs
+be45767 perf: bank-conflict-free LDS.128 transposed smem for Q4_K/Q6_K/IQ2_S/IQ3_S GEMMs
+be818de perf: cooperative smem tiled GEMM (64x64) for Q4_K prefill
+5c8c45e perf: cooperative smem tiled GEMM (64x64) for IQ2_S/IQ3_S and small-token decode fallback
+aba3b48 perf: cooperative smem tiled GEMM (64x64) for Q6_K prefill
+70e3518 docs: rewrite HANDOFF as a factual state record for handover
 5e5820f fix: flush weight uploads per layer so 7B models stop losing the device
 ba5e904 perf: dp4a kernels for IQ2_S and IQ3_S (Gemini Step 6)
 ee04bd3 perf: Q6_K dp4a kernels and per-quant sub-block-sum semantics (Step 5)
@@ -405,13 +423,8 @@ b294a13 perf: batch prefill chunks across a token dimension
 
 ## 11. 已知限制（事实）
 
-1. **prefill 落后 llama.cpp 0.27-0.57x**，decode 领先 1.06-1.23x（见 §3.1）。
-2. **7B 加载慢**：12-22 s，主要受 PCIe 1.1 x4（≈870 MB/s）限制，
-   5.1 GB 权重理论下限已 ~6 s。
-3. **7B 单 chunk 上限压着 TDR**：132 token 时 `prompt_ms` 640-1000 ms，
-   chunk 再大就有 device lost 风险。
-4. `attention` 仍会写一份全局 `scores` buffer（`chunk × head_count × capacity` 个 f32，
-   1.8B ctx4096 约 12 MB，7B 约 58 MB）。
-5. 网格表搬 smem 的可能性只做了静态估算，没有实测。
-6. 显存对比表不完整：llama.cpp 侧只有 1.8B-Q8_0 一个可信读数（2223 MiB），
+1. **prefill 仍落后 llama.cpp 0.52-0.67x**（已从 0.27-0.57x 大幅收窄），decode 领先 1.08-1.28x（见 §3.1）。
+2. **7B 加载时间**：9.3-11.1 s，已逼近 PCIe 1.1 x4（≈870 MB/s）传输与磁盘读取之和的物理下限。
+3. 网格表搬 smem 的可能性只做了静态估算，没有实测（但协作 `BT=64` 解包已将 IQ 查表频率降低 16-32×，7B-IQ2 `gate_up` 已达 ~3.0 TMAC/s）。
+4. 显存对比表不完整：llama.cpp 侧只有 1.8B-Q8_0 一个可信读数（2223 MiB），
    其余需空卡重测。
