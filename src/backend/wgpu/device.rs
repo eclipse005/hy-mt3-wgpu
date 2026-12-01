@@ -63,8 +63,16 @@ impl GpuOp {
     }
 }
 
+pub(super) struct Profiler {
+    pub(super) queries: wgpu::QuerySet,
+    pub(super) resolve: Buffer,
+    pub(super) readback: Buffer,
+    pub(super) count: u32,
+}
+
 #[allow(dead_code)]
 pub(super) struct WgpuCore {
+    pub(super) profiler: Option<Profiler>,
     pub(super) device: Device,
     pub(super) queue: Queue,
     pub(super) linear_layout: BindGroupLayout,
@@ -109,9 +117,15 @@ impl WgpuCore {
             .next()
             .context("no matching wgpu adapter")?;
         let info = adapter.get_info();
+        let profile = std::env::var_os("HY_PROFILE").is_some();
+        let mut required_features = wgpu::Features::empty();
+        if profile {
+            required_features |=
+                wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             label: Some("hy-mt3-wgpu"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::default(),
             ..Default::default()
         }))?;
@@ -143,8 +157,11 @@ impl WgpuCore {
                 label: Some("hy-mt3-linear-pipeline"),
                 layout: Some(&linear_pipeline_layout),
                 module: &module,
-                entry_point: Some("linear"),
-                compilation_options: Default::default(),
+                entry_point: Some(wgpu_shader::entry_point(quant)),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
                 cache: None,
             });
             linear_pipelines.insert(quant, pipeline);
@@ -261,8 +278,34 @@ impl WgpuCore {
             BufferUsages::COPY_DST,
         );
 
+        let profiler = if profile {
+            let count = 640u32;
+            Some(Profiler {
+                queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("hy-mt3-profile-queries"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count,
+                }),
+                resolve: device.create_buffer(&BufferDescriptor {
+                    label: Some("hy-mt3-profile-resolve"),
+                    size: (count * 8) as u64,
+                    usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                readback: device.create_buffer(&BufferDescriptor {
+                    label: Some("hy-mt3-profile-readback"),
+                    size: (count * 8) as u64,
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                count,
+            })
+        } else {
+            None
+        };
         device.poll(wgpu::PollType::wait_indefinitely())?;
         Ok(Self {
+            profiler,
             device,
             queue,
             linear_layout,

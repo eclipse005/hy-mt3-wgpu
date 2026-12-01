@@ -180,6 +180,32 @@ fn attention_matches_cpu() {
     assert!(diff < 1e-4);
 }
 
+fn read_u32(core: &WgpuCore, buffer: &Buffer, len: usize) -> Vec<u32> {
+    let size = len * 4;
+    let readback = core.device.create_buffer(&BufferDescriptor {
+        label: Some("test-read-u32"),
+        size: size as u64,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = core.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, size as u64);
+    core.queue.submit([encoder.finish()]);
+    let (sender, receiver) = mpsc::channel();
+    readback.slice(..).map_async(MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    core.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    receiver.recv().unwrap().unwrap();
+    let mapped = readback.slice(..).get_mapped_range().unwrap();
+    let values = bytemuck::cast_slice(&mapped[..]).to_vec();
+    drop(mapped);
+    readback.unmap();
+    values
+}
+
 fn f32_buffer(core: &WgpuCore, values: &[f32]) -> Buffer {
     let buffer = storage_buffer(
         &core.device,
@@ -411,5 +437,158 @@ fn linear_matches_cpu_dequantized_reference() {
             dot_activated(quant, model.tensor_row(tensor, 0), &input, &activation).unwrap()
         );
         assert!(max_diff <= 2e-3, "{name}: {max_diff}");
+    }
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn q8_0_activation_matches_cpu() {
+    use crate::backend::quant::QuantActivation;
+    use crate::gguf::QuantType;
+
+    let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0).unwrap());
+    let cols = 2048usize;
+    let input: Vec<f32> = (0..cols)
+        .map(|i| ((i * 37 % 101) as f32 - 50.0) / 23.0)
+        .collect();
+    let input_buffer = f32_buffer(&core, &input);
+    let blocks = cols / 32;
+    let words = blocks * 9;
+    let output_buffer = storage_buffer(
+        &core.device,
+        "q8-act-output",
+        words * 4,
+        BufferUsages::COPY_SRC,
+    );
+    let params = core.device.create_buffer(&BufferDescriptor {
+        label: Some("q8-act-params"),
+        size: 8,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    core.queue
+        .write_buffer(&params, 0, bytemuck::cast_slice(&[cols as u32, 32u32]));
+    let bind_group = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("q8-act-bind"),
+        layout: &core.activation_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: input_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: output_buffer.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = core.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(core.activation_pipelines.get(&QuantType::Q8_0).unwrap());
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(blocks as u32, 1, 1);
+    }
+    core.queue.submit([encoder.finish()]);
+    let gpu = read_u32(&core, &output_buffer, words);
+
+    let QuantActivation::Q8_0(cpu) = quantize_activation(&input, QuantType::Q8_0).unwrap() else {
+        panic!("expected Q8_0 activation");
+    };
+    let mut scale_mismatch = 0;
+    let mut max_scale_diff = 0.0f32;
+    let mut q_mismatch = 0;
+    let mut first = None;
+    for (block, cpu_block) in cpu.iter().enumerate() {
+        let d = f32::from_bits(gpu[block * 9]);
+        max_scale_diff = max_scale_diff.max((d - cpu_block.d).abs());
+        if d.to_bits() != cpu_block.d.to_bits() {
+            scale_mismatch += 1;
+        }
+        for lane in 0..32 {
+            let word = gpu[block * 9 + 1 + lane / 4];
+            let byte = ((word >> ((lane % 4) * 8)) & 0xff) as u8;
+            let q = byte as i8;
+            if q != cpu_block.qs[lane] {
+                q_mismatch += 1;
+                if first.is_none() {
+                    first = Some((block, lane, q, cpu_block.qs[lane]));
+                }
+            }
+        }
+    }
+    println!(
+        "blocks={blocks} scale_mismatch={scale_mismatch} max_scale_diff={max_scale_diff:e} q_mismatch={q_mismatch} first={first:?}"
+    );
+    assert_eq!(scale_mismatch, 0);
+    // SPIR-V 只要求除法精确到 2.5 ulp，1.0/d 与 Rust 可能差 1 ulp，
+    // 少数正好落在 .5 边界上的元素会因此偏 1 个 LSB。布局错位会造成成百上千个不一致，
+    // 所以这里只容忍个位数。
+    assert!(q_mismatch <= 8, "q_mismatch={q_mismatch}");
+}
+
+#[test]
+#[ignore = "requires a local GGUF and a wgpu adapter"]
+fn dispatch_overhead_probe() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q8_0.gguf").unwrap();
+    let core = Arc::new(
+        WgpuCore::new(
+            None,
+            64,
+            128,
+            model.config.head_count,
+            model.config.rope_theta,
+        )
+        .unwrap(),
+    );
+    let tensor = &model.layers[0].q;
+    let input = vec![0.01f32; tensor.cols()];
+    let input_buffer = f32_buffer(&core, &input);
+    let output_buffer = storage_buffer(
+        &core.device,
+        "probe-output",
+        tensor.rows() * 4,
+        BufferUsages::COPY_SRC,
+    );
+    let linear =
+        WgpuLinear::new(core.clone(), &model, tensor, &input_buffer, &output_buffer).unwrap();
+    for repeats in [1u32, 8, 32, 128] {
+        for _ in 0..2 {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                for _ in 0..repeats {
+                    linear.record(&mut pass);
+                }
+            }
+            core.queue.submit([encoder.finish()]);
+            core.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let rounds = 5;
+        for _ in 0..rounds {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                for _ in 0..repeats {
+                    linear.record(&mut pass);
+                }
+            }
+            core.queue.submit([encoder.finish()]);
+            core.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        println!(
+            "repeats={repeats:>3} total={total_ms:.3} ms per_dispatch={:.4} ms",
+            total_ms / repeats as f64
+        );
     }
 }

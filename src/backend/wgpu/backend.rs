@@ -313,6 +313,64 @@ fn weight_buffer(core: &WgpuCore, values: &[f32]) -> Buffer {
     buffer
 }
 
+impl WgpuBackend {
+    fn report_profile(&self, labels: &[&'static str]) {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Some(profiler) = self.core.profiler.as_ref() else {
+            return;
+        };
+        let readback = profiler.readback.clone();
+        let (sender, receiver) = mpsc::channel();
+        readback.slice(..).map_async(MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        if self
+            .core
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .is_err()
+        {
+            return;
+        }
+        if !receiver.recv().map(|r| r.is_ok()).unwrap_or(false) {
+            eprintln!("HY_PROFILE: map failed");
+            return;
+        }
+        let mapped = match readback.slice(..).get_mapped_range() {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                eprintln!("HY_PROFILE: get_mapped_range failed: {error}");
+                return;
+            }
+        };
+        let stamps: Vec<u64> = bytemuck::cast_slice(&mapped[..]).to_vec();
+        drop(mapped);
+        readback.unmap();
+        if ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let mut totals: Vec<(&'static str, f64)> = Vec::new();
+        for (index, label) in labels.iter().enumerate() {
+            let delta = stamps[index + 1].saturating_sub(stamps[index]) as f64 / 1e6;
+            match totals.iter_mut().find(|(name, _)| name == label) {
+                Some(entry) => entry.1 += delta,
+                None => totals.push((label, delta)),
+            }
+        }
+        let pass_ms = stamps[labels.len()].saturating_sub(stamps[0]) as f64 / 1e6;
+        let sum: f64 = totals.iter().map(|(_, ms)| *ms).sum();
+        println!("--- HY_PROFILE: token pass {pass_ms:.3} ms (gaps {:.3} ms) ---", pass_ms - sum);
+        totals.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (label, ms) in &totals {
+            println!(
+                "{label:>10}: {ms:8.3} ms  {:5.1}%  per_layer={:.3} ms",
+                ms / pass_ms * 100.0,
+                ms / self.layers.len() as f64
+            );
+        }
+    }
+}
+
 impl Backend for WgpuBackend {
     fn name(&self) -> &str {
         &self.core.adapter_name
@@ -343,6 +401,18 @@ impl Backend for WgpuBackend {
         self.core
             .queue
             .write_buffer(&self.hidden[0], 0, bytemuck::cast_slice(&embedding));
+        const LAYER_LABELS: [&str; 10] = [
+            "qkv", "rope_q", "rope_k", "kv", "o", "res_ffn", "gate_up", "silu", "down", "res_next",
+        ];
+        let mut labels: Vec<&'static str> = Vec::new();
+        if self.core.profiler.is_some() {
+            labels.push("init_norm");
+            for _ in 0..self.layers.len() {
+                labels.extend(LAYER_LABELS);
+            }
+            labels.push("output");
+        }
+        let mut tick = 0u32;
         let mut encoder =
             self.core
                 .device
@@ -354,8 +424,18 @@ impl Backend for WgpuBackend {
                 label: Some("hy-mt3-token-pass"),
                 timestamp_writes: None,
             });
+            macro_rules! mark {
+                () => {
+                    if let Some(profiler) = self.core.profiler.as_ref() {
+                        pass.write_timestamp(&profiler.queries, tick);
+                        tick += 1;
+                    }
+                };
+            }
+            mark!();
             self.initial_norm.record(&mut pass, 1);
             for layer in &self.layers {
+                mark!();
                 layer.qkv.record(&mut pass);
                 layer.rope_q.set_params(
                     &self.core,
@@ -377,19 +457,41 @@ impl Backend for WgpuBackend {
                         cfg.rms_norm_eps.to_bits(),
                     ),
                 );
+                mark!();
                 layer.rope_q.record(&mut pass, cfg.head_count as u32);
+                mark!();
                 layer.rope_k.record(&mut pass, cfg.kv_head_count as u32);
+                mark!();
                 layer.kv.record(&mut pass, &self.core, position);
+                mark!();
                 layer.o.record(&mut pass);
+                mark!();
                 layer.residual_ffn.record(&mut pass, 1);
+                mark!();
                 layer.gate_up.record(&mut pass);
+                mark!();
                 layer
                     .silu
                     .record(&mut pass, (cfg.feed_forward_size as u32).div_ceil(64));
+                mark!();
                 layer.down.record(&mut pass);
+                mark!();
                 layer.residual_next.record(&mut pass, 1);
             }
+            mark!();
             self.output.record(&mut pass);
+            mark!();
+        }
+        let profile_len = labels.len() as u32;
+        if let Some(profiler) = self.core.profiler.as_ref() {
+            encoder.resolve_query_set(&profiler.queries, 0..profile_len + 1, &profiler.resolve, 0);
+            encoder.copy_buffer_to_buffer(
+                &profiler.resolve,
+                0,
+                &profiler.readback,
+                0,
+                (profile_len as u64 + 1) * 8,
+            );
         }
         encoder.copy_buffer_to_buffer(
             &self.logits,
@@ -413,6 +515,9 @@ impl Backend for WgpuBackend {
         drop(mapped);
         readback.unmap();
         self.position += 1;
+        if profile_len > 0 {
+            self.report_profile(&labels);
+        }
         Ok(logits)
     }
 }

@@ -1,10 +1,24 @@
 use crate::gguf::QuantType;
 
+// Q8_0 的激活量化布局与权重不同：每 32 个元素 = 9 个 u32（1 个 scale + 8 个打包 int8），
+// 以便 decode linear 直接用 dot4I8Packed 做整数点积。
+const Q8_0_ACT_WORDS_PER_BLOCK: u32 = 9;
+
+pub fn activation_words(quant: QuantType, cols: usize) -> usize {
+    match quant {
+        QuantType::F32 | QuantType::F16 => cols,
+        QuantType::Q8_0 => (cols / 32) * Q8_0_ACT_WORDS_PER_BLOCK as usize,
+        _ => (cols / quant.block_len()) * (quant.block_len() + 1),
+    }
+}
+
 pub fn shader_source(quant: QuantType) -> String {
+    if quant == QuantType::Q8_0 {
+        return q8_0_activation_shader();
+    }
     let quant_id = match quant {
         QuantType::F32 => 0,
         QuantType::F16 => 1,
-        QuantType::Q8_0 => 8,
         QuantType::Q4_K => 12,
         QuantType::Q6_K => 14,
         QuantType::IQ2_S => 22,
@@ -36,12 +50,7 @@ fn quantize_activation(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     let packed_base = block * (length + 1u);
     var amax = 0.0;
     var max_value = 0.0;
-    if (QTYPE == 8u) {{
-        for (var j = lane; j < 32u; j += 64u) {{
-            let value = bitcast<f32>(input[base + j]);
-            amax = max(amax, abs(value));
-        }}
-    }} else if (QTYPE != 0u && QTYPE != 1u) {{
+    if (QTYPE != 0u && QTYPE != 1u) {{
         for (var j = lane; j < 256u; j += 64u) {{
             let value = bitcast<f32>(input[base + j]);
             let ax = abs(value);
@@ -59,11 +68,7 @@ fn quantize_activation(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
         workgroupBarrier();
     }}
     if (lane == 0u) {{
-        if (QTYPE == 8u) {{
-            let d = shared_amax[0] / 127.0;
-            shared_id = select(0.0, 1.0 / d, d != 0.0);
-            shared_d = half_to_f32(f32_to_f16_bits(d));
-        }} else if (QTYPE != 0u && QTYPE != 1u) {{
+        if (QTYPE != 0u && QTYPE != 1u) {{
             if (shared_amax[0] != 0.0) {{
                 shared_id = -127.0 / shared_max[0];
                 shared_d = 1.0 / shared_id;
@@ -79,9 +84,7 @@ fn quantize_activation(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
         if (lane == 0u) {{ output[packed_base] = bitcast<u32>(shared_d); }}
         for (var j = lane; j < length; j += 64u) {{
             let value = bitcast<f32>(input[base + j]);
-            var q = 0;
-            if (QTYPE == 8u) {{ q = i32(round(value * shared_id)); }}
-            else {{ q = min(nearest_int(value * shared_id), 127); }}
+            let q = min(nearest_int(value * shared_id), 127);
             output[packed_base + 1u + j] = bitcast<u32>(q);
         }}
     }}
@@ -90,6 +93,77 @@ fn quantize_activation(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     );
     format!(
         "{}\n{}\n{body}",
+        super::wgsl_common::HALF_TO_F32,
+        super::wgsl_common::F32_TO_F16
+    )
+}
+
+fn q8_0_activation_shader() -> String {
+    let body = r#"
+struct Params {
+    cols: u32,
+    block_len: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> input: array<u32>;
+@group(0) @binding(2) var<storage, read_write> output: array<u32>;
+
+var<workgroup> shared_amax: array<f32, 32>;
+var<workgroup> shared_q: array<i32, 32>;
+var<workgroup> shared_d: f32;
+var<workgroup> shared_id: f32;
+
+@compute @workgroup_size(32, 1, 1)
+fn quantize_activation(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
+    let block = group.x;
+    let base = block * 32u;
+    let value = bitcast<f32>(input[base + lane]);
+    shared_amax[lane] = abs(value);
+    workgroupBarrier();
+
+    for (var stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            shared_amax[lane] = max(shared_amax[lane], shared_amax[lane + stride]);
+        }
+        workgroupBarrier();
+    }
+
+    if (lane == 0u) {
+        let d = shared_amax[0] / 127.0;
+        shared_id = select(0.0, 1.0 / d, d != 0.0);
+        // pack2x16float 在本驱动上不是 RTNE，与 Rust f16::from_f32 不一致，改用显式转换。
+        shared_d = half_to_f32(f32_to_f16_bits(d));
+    }
+    workgroupBarrier();
+
+    // Rust/llama.cpp 的 round 是 ties-away-from-zero，WGSL round 是 ties-to-even，必须手写。
+    let scaled = value * shared_id;
+    let rounded = trunc(scaled + select(-0.5, 0.5, scaled >= 0.0));
+    shared_q[lane] = clamp(i32(rounded), -127, 127);
+    workgroupBarrier();
+
+    let packed_base = block * 9u;
+    if (lane == 0u) {
+        output[packed_base] = bitcast<u32>(shared_d);
+    }
+    if (lane < 8u) {
+        let idx = lane * 4u;
+        let b0 = u32(shared_q[idx + 0u]) & 0xffu;
+        let b1 = u32(shared_q[idx + 1u]) & 0xffu;
+        let b2 = u32(shared_q[idx + 2u]) & 0xffu;
+        let b3 = u32(shared_q[idx + 3u]) & 0xffu;
+        output[packed_base + 1u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    }
+}
+"#;
+    format!(
+        "{}
+{}
+{body}",
         super::wgsl_common::HALF_TO_F32,
         super::wgsl_common::F32_TO_F16
     )

@@ -8,10 +8,13 @@ use wgpu::{
 };
 
 use super::device::{storage_buffer, WgpuCore};
+use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
 use crate::model::{HunyuanDense, QuantTensor};
 
 const MAX_WEIGHT_CHUNK: usize = 64 * 1024 * 1024;
+const Q8_ROWS_PER_WG: u32 = 8;
+const Q8_WORDS_PER_PAIR: usize = 17;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -45,6 +48,33 @@ pub(super) struct WgpuLinear {
     activation_pipeline: ComputePipeline,
     activation_bind_group: BindGroup,
     activation_blocks: u32,
+}
+
+// Q8_0 权重在加载期重排：每两个相邻 block（68 B）排成
+// word[0] = d0 | d1 << 16，word[1..8] = qs0，word[9..16] = qs1，
+// 使 qs 全程 4 字节对齐，字节数与 GGUF 原始布局完全一致。
+fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let blocks = cols / 32;
+    let num_pairs = blocks.div_ceil(2);
+    let src_row_bytes = blocks * 34;
+    let mut dst = vec![0u8; rows * num_pairs * 68];
+    for row in 0..rows {
+        let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
+        let dst_row = &mut dst[row * num_pairs * 68..(row + 1) * num_pairs * 68];
+        for pair in 0..num_pairs {
+            let lo = pair * 2;
+            let dst_pair = &mut dst_row[pair * 68..(pair + 1) * 68];
+            let src_lo = &src_row[lo * 34..(lo + 1) * 34];
+            dst_pair[0..2].copy_from_slice(&src_lo[0..2]);
+            dst_pair[4..36].copy_from_slice(&src_lo[2..34]);
+            if lo + 1 < blocks {
+                let src_hi = &src_row[(lo + 1) * 34..(lo + 2) * 34];
+                dst_pair[2..4].copy_from_slice(&src_hi[0..2]);
+                dst_pair[36..68].copy_from_slice(&src_hi[2..34]);
+            }
+        }
+    }
+    dst
 }
 
 impl WgpuLinear {
@@ -83,12 +113,13 @@ impl WgpuLinear {
             rows += tensor.rows();
             data.extend_from_slice(model.tensor_data(tensor));
         }
-        let rows_per_chunk = (MAX_WEIGHT_CHUNK / row_bytes).max(1).min(rows);
-        let activation_len = if matches!(quant, QuantType::F32 | QuantType::F16) {
-            cols
+        let gpu_row_bytes = if quant == QuantType::Q8_0 {
+            (cols / 32).div_ceil(2) * 68
         } else {
-            (cols / quant.block_len()) * (quant.block_len() + 1)
+            row_bytes
         };
+        let rows_per_chunk = (MAX_WEIGHT_CHUNK / gpu_row_bytes).max(1).min(rows);
+        let activation_len = wgpu_activation::activation_words(quant, cols);
         let activation = storage_buffer(
             &core.device,
             "hy-mt3-activation",
@@ -137,8 +168,12 @@ impl WgpuLinear {
         let mut chunks = Vec::new();
         for row_start in (0..rows).step_by(rows_per_chunk) {
             let chunk_rows = rows_per_chunk.min(rows - row_start);
-            let mut bytes =
-                data[row_start * row_bytes..(row_start + chunk_rows) * row_bytes].to_vec();
+            let raw = &data[row_start * row_bytes..(row_start + chunk_rows) * row_bytes];
+            let mut bytes = if quant == QuantType::Q8_0 {
+                repack_q8_0(raw, chunk_rows, cols)
+            } else {
+                raw.to_vec()
+            };
             bytes.resize(bytes.len().div_ceil(4) * 4, 0);
             let weight = storage_buffer(
                 &core.device,
@@ -196,6 +231,7 @@ impl WgpuLinear {
                 bind_group,
             });
         }
+        let _ = Q8_WORDS_PER_PAIR;
         Ok(Self {
             core,
             chunks,
@@ -218,7 +254,7 @@ impl WgpuLinear {
             );
             pass.set_bind_group(0, &chunk.bind_group, &[]);
             let groups = if chunk.quant == QuantType::Q8_0 {
-                (chunk.rows as u32).div_ceil(2)
+                (chunk.rows as u32).div_ceil(Q8_ROWS_PER_WG)
             } else {
                 chunk.rows as u32
             };

@@ -1,10 +1,20 @@
 use crate::gguf::QuantType;
 
+pub fn entry_point(quant: QuantType) -> &'static str {
+    if quant == QuantType::Q8_0 {
+        "linear_q8_dp4a"
+    } else {
+        "linear"
+    }
+}
+
 pub fn shader_source(quant: QuantType) -> String {
+    if quant == QuantType::Q8_0 {
+        return q8_0_dp4a_shader();
+    }
     let quant_id = match quant {
         QuantType::F32 => 0,
         QuantType::F16 => 1,
-        QuantType::Q8_0 => 8,
         QuantType::Q4_K => 12,
         QuantType::Q6_K => 14,
         QuantType::IQ2_S => 22,
@@ -46,7 +56,6 @@ fn signed_byte(value: u32) -> i32 {{
 
 fn block_len() -> u32 {{
     if (QTYPE == 0u || QTYPE == 1u) {{ return 1u; }}
-    if (QTYPE == 8u) {{ return 32u; }}
     return 256u;
 }}
 
@@ -78,11 +87,6 @@ fn dequant(row: u32, block: u32, lane: u32) -> f32 {{
     }}
     if (QTYPE == 1u) {{
         return half_to_f32(u32_at((row * params.cols + block) * 2u) & 0xffffu);
-    }}
-    if (QTYPE == 8u) {{
-        let base = (row * (params.cols / 32u) + block) * 34u;
-        let d = half_to_f32(u32_at(base) & 0xffffu);
-        return f32(signed_byte(byte_at(base + 2u + lane))) * d;
     }}
     if (QTYPE == 12u) {{
         let base = (row * (params.cols / 256u) + block) * 144u;
@@ -151,32 +155,16 @@ fn dequant(row: u32, block: u32, lane: u32) -> f32 {{
 
 @compute @workgroup_size(64, 1, 1)
 fn linear(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {{
-    let rows_per_group = select(1u, 2u, QTYPE == 8u);
-    let lanes_per_row = select(64u, 32u, QTYPE == 8u);
-    let row = group.x * rows_per_group + lane / lanes_per_row;
-    let lane_in_row = lane % lanes_per_row;
+    let row = group.x;
     if (row >= params.rows) {{ return; }}
     var sum = 0.0;
-    if (QTYPE == 8u) {{
-        let blocks = params.cols / 32u;
-        for (var block = lane_in_row; block < blocks; block += 32u) {{
-            let packed = block * 33u;
-            let activation_scale = bitcast<f32>(input[packed]);
-            let weight_base = (row * blocks + block) * 34u;
-            let weight_scale = half_to_f32(u32_at(weight_base) & 0xffffu);
-            var sumi = 0;
-            for (var j = 0u; j < 32u; j++) {{
-                sumi += signed_byte(byte_at(weight_base + 2u + j)) * i32(input[packed + 1u + j]);
-            }}
-            sum += f32(sumi) * weight_scale * activation_scale;
-        }}
-    }} else if (QTYPE == 0u || QTYPE == 1u) {{
-        for (var column = lane_in_row; column < params.cols; column += lanes_per_row) {{
+    if (QTYPE == 0u || QTYPE == 1u) {{
+        for (var column = lane; column < params.cols; column += 64u) {{
             sum += dequant(row, column, 0u) * bitcast<f32>(input[column]);
         }}
     }} else {{
         let length = block_len();
-        for (var column = lane_in_row; column < params.cols; column += lanes_per_row) {{
+        for (var column = lane; column < params.cols; column += 64u) {{
             let block = column / length;
             let within = column % length;
             let packed = block * (length + 1u);
@@ -186,13 +174,106 @@ fn linear(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
     }}
     partial[lane] = sum;
     workgroupBarrier();
-    for (var stride = lanes_per_row / 2u; stride > 0u; stride >>= 1u) {{
-        if (lane_in_row < stride) {{ partial[lane] += partial[lane + stride]; }}
+    for (var stride = 32u; stride > 0u; stride >>= 1u) {{
+        if (lane < stride) {{ partial[lane] += partial[lane + stride]; }}
         workgroupBarrier();
     }}
-    if (lane_in_row == 0u) {{ output[params.row_offset + row] = bitcast<u32>(partial[lane]); }}
+    if (lane == 0u) {{ output[params.row_offset + row] = bitcast<u32>(partial[lane]); }}
 }}
 "#
     );
     format!("{}\n{body}", super::wgsl_common::HALF_TO_F32)
+}
+
+fn q8_0_dp4a_shader() -> String {
+    r#"
+struct Params {
+    cols: u32,
+    rows: u32,
+    row_offset: u32,
+    block_bytes: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> input: array<u32>;
+@group(0) @binding(2) var<storage, read> weight: array<u32>;
+@group(0) @binding(3) var<storage, read_write> output: array<u32>;
+@group(0) @binding(4) var<storage, read> tables: array<u32>;
+
+const ROWS_PER_WG: u32 = 8u;
+const LANES_PER_ROW: u32 = 32u;
+const TILE_BLOCKS: u32 = 64u;
+const ACT_WORDS_PER_BLOCK: u32 = 9u;
+const WORDS_PER_PAIR: u32 = 17u;
+
+var<workgroup> x_smem: array<u32, 576>;
+var<workgroup> partial: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn linear_q8_dp4a(
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let row_in_wg = lid / LANES_PER_ROW;
+    let lane = lid % LANES_PER_ROW;
+    let row = group.x * ROWS_PER_WG + row_in_wg;
+    let valid_row = row < params.rows;
+
+    let blk_slot = lane >> 3u;
+    let u32_slot = lane & 7u;
+
+    let total_blocks = params.cols / 32u;
+    let num_pairs = (total_blocks + 1u) / 2u;
+    let row_pair_base = row * num_pairs;
+
+    var acc = 0.0;
+
+    for (var tile_start = 0u; tile_start < total_blocks; tile_start += TILE_BLOCKS) {
+        let tile_blocks = min(TILE_BLOCKS, total_blocks - tile_start);
+        let tile_words = tile_blocks * ACT_WORDS_PER_BLOCK;
+        let global_act_base = tile_start * ACT_WORDS_PER_BLOCK;
+
+        for (var i = lid; i < tile_words; i += 256u) {
+            x_smem[i] = input[global_act_base + i];
+        }
+        workgroupBarrier();
+
+        if (valid_row) {
+            for (var local_blk = blk_slot; local_blk < tile_blocks; local_blk += 4u) {
+                let global_blk = tile_start + local_blk;
+                let pair_idx = global_blk >> 1u;
+                let is_hi = global_blk & 1u;
+                let word_base = (row_pair_base + pair_idx) * WORDS_PER_PAIR;
+
+                let scales = unpack2x16float(weight[word_base]);
+                let d_w = select(scales.x, scales.y, is_hi != 0u);
+                let w_u32 = weight[word_base + 1u + is_hi * 8u + u32_slot];
+
+                let act_base = local_blk * ACT_WORDS_PER_BLOCK;
+                let d_x = bitcast<f32>(x_smem[act_base]);
+                let x_u32 = x_smem[act_base + 1u + u32_slot];
+
+                let prod = dot4I8Packed(w_u32, x_u32);
+                acc += f32(prod) * (d_w * d_x);
+            }
+        }
+        workgroupBarrier();
+    }
+
+    partial[lid] = acc;
+    workgroupBarrier();
+
+    for (var stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            partial[lid] += partial[lid + stride];
+        }
+        workgroupBarrier();
+    }
+
+    if (valid_row && lane == 0u) {
+        output[params.row_offset + row] = bitcast<u32>(partial[lid]);
+    }
+}
+"#
+    .to_owned()
 }

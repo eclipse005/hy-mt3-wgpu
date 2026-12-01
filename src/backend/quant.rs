@@ -181,8 +181,8 @@ pub(crate) enum QuantActivation {
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Q8_0Block {
-    d: f32,
-    qs: [i8; 32],
+    pub(crate) d: f32,
+    pub(crate) qs: [i8; 32],
 }
 
 #[allow(non_camel_case_types)]
