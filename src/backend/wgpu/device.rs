@@ -91,6 +91,7 @@ pub(super) struct WgpuCore {
     pub(super) queue: Queue,
     pub(super) linear_layout: BindGroupLayout,
     pub(super) linear_pipelines: HashMap<QuantType, ComputePipeline>,
+    pub(super) gemm_pipeline: ComputePipeline,
     pub(super) activation_layout: BindGroupLayout,
     pub(super) activation_pipelines: HashMap<QuantType, ComputePipeline>,
     pub(super) ops_layout: BindGroupLayout,
@@ -181,6 +182,22 @@ impl WgpuCore {
             });
             linear_pipelines.insert(quant, pipeline);
         }
+
+        let gemm_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hy-mt3-gemm-shader"),
+            source: ShaderSource::Wgsl(wgpu_shader::gemm_shader_source().into()),
+        });
+        let gemm_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("hy-mt3-gemm-pipeline"),
+            layout: Some(&linear_pipeline_layout),
+            module: &gemm_module,
+            entry_point: Some("linear_q8_gemm"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
 
         let activation_layout = storage_layout(&device, "hy-mt3-activation-layout", 3, &[2]);
         let activation_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -324,6 +341,7 @@ impl WgpuCore {
             queue,
             linear_layout,
             linear_pipelines,
+            gemm_pipeline,
             activation_layout,
             activation_pipelines,
             ops_layout,

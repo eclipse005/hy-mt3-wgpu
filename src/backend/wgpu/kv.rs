@@ -26,12 +26,7 @@ impl KvCache {
         output: &Buffer,
     ) -> Result<Self> {
         let bytes = config.kv_head_count * capacity * config.head_dim * 2 * 2;
-        let buffer = storage_buffer(
-            &core.device,
-            "hy-mt3-kv-f16",
-            bytes,
-            BufferUsages::COPY_DST,
-        );
+        let buffer = storage_buffer(&core.device, "hy-mt3-kv-f16", bytes, BufferUsages::COPY_DST);
         let query_size = config.query_size();
         let kv_size = config.kv_size();
         let qkv_size = query_size + kv_size * 2;

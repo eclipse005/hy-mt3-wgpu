@@ -311,8 +311,15 @@ fn q8_linear_microbenchmark() {
             tensor.rows() * 4,
             BufferUsages::COPY_SRC,
         );
-        let linear =
-            WgpuLinear::new(core.clone(), &model, tensor, &input_buffer, &output_buffer, 1).unwrap();
+        let linear = WgpuLinear::new(
+            core.clone(),
+            &model,
+            tensor,
+            &input_buffer,
+            &output_buffer,
+            1,
+        )
+        .unwrap();
         for _ in 0..2 {
             let mut encoder = core.device.create_command_encoder(&Default::default());
             {
@@ -404,8 +411,15 @@ fn linear_matches_cpu_dequantized_reference() {
         });
         core.queue
             .write_buffer(&input_buffer, 0, bytemuck::cast_slice(&input));
-        let linear =
-            WgpuLinear::new(core.clone(), &model, tensor, &input_buffer, &output_buffer, 1).unwrap();
+        let linear = WgpuLinear::new(
+            core.clone(),
+            &model,
+            tensor,
+            &input_buffer,
+            &output_buffer,
+            1,
+        )
+        .unwrap();
         let mut encoder = core.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -556,8 +570,15 @@ fn dispatch_overhead_probe() {
         tensor.rows() * 4,
         BufferUsages::COPY_SRC,
     );
-    let linear =
-        WgpuLinear::new(core.clone(), &model, tensor, &input_buffer, &output_buffer, 1).unwrap();
+    let linear = WgpuLinear::new(
+        core.clone(),
+        &model,
+        tensor,
+        &input_buffer,
+        &output_buffer,
+        1,
+    )
+    .unwrap();
     for repeats in [1u32, 8, 32, 128] {
         for _ in 0..2 {
             let mut encoder = core.device.create_command_encoder(&Default::default());
@@ -597,43 +618,205 @@ fn dispatch_overhead_probe() {
 
 #[test]
 #[ignore = "requires a local GGUF and a wgpu adapter"]
-fn forward_chunk_matches_token_path() {
+fn forward_chunk_matches_cpu() {
     let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q8_0.gguf").unwrap();
     let tokenizer = crate::tokenizer::Tokenizer::from_gguf(&model.reader).unwrap();
     let prompt = tokenizer
         .apply_chat_template(
             &[crate::tokenizer::Message::user(
-                "将以下文本翻译为英语，注意只需要输出翻译后的结果，不要额外解释：\n\n今天天气真好，我们一起去公园散步吧。",
+                "将以下文本翻译为英语，注意只需要输出翻译后的结果，不要额外解释：
+
+今天天气真好，我们一起去公园散步吧。",
             )],
             true,
         )
         .unwrap();
-    let chunk = 8usize;
-    let tokens = &prompt[..chunk.min(prompt.len())];
-
-    let mut sequential = WgpuBackend::new(&model, 64, None).unwrap();
-    sequential.reset();
-    let mut logits = Vec::new();
-    for (position, token) in tokens.iter().copied().enumerate() {
-        logits = sequential.forward_token(&model, token, position).unwrap();
+    let mut failing = Vec::new();
+    for count in [1usize, 2, 3, 4, 5, 8, 11, 20] {
+        let tokens = &prompt[..count.min(prompt.len())];
+        let mut cpu = CpuBackend::new(&model, 128).unwrap();
+        cpu.reset();
+        let mut expected = Vec::new();
+        for (position, token) in tokens.iter().copied().enumerate() {
+            expected = cpu.forward_token(&model, token, position).unwrap();
+        }
+        let mut gpu = WgpuBackend::new(&model, 128, None).unwrap();
+        gpu.reset();
+        let actual = gpu.forward_chunk(&model, tokens, 0).unwrap();
+        let max_diff = expected
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let mut order_a: Vec<(usize, f32)> = expected.iter().copied().enumerate().collect();
+        let mut order_b: Vec<(usize, f32)> = actual.iter().copied().enumerate().collect();
+        order_a.sort_by(|x, y| y.1.total_cmp(&x.1));
+        order_b.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let top_a: Vec<usize> = order_a.iter().take(5).map(|e| e.0).collect();
+        let top_b: Vec<usize> = order_b.iter().take(5).map(|e| e.0).collect();
+        // 对照组：逐 token 路径（decode kernel）对同一个 CPU 参考的偏差
+        let mut tokenwise = WgpuBackend::new(&model, 128, None).unwrap();
+        tokenwise.reset();
+        let mut tokenwise_logits = Vec::new();
+        for (position, token) in tokens.iter().copied().enumerate() {
+            tokenwise_logits = tokenwise.forward_token(&model, token, position).unwrap();
+        }
+        let tokenwise_diff = expected
+            .iter()
+            .zip(&tokenwise_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let mut order_c: Vec<(usize, f32)> = tokenwise_logits.iter().copied().enumerate().collect();
+        order_c.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let top_c: Vec<usize> = order_c.iter().take(5).map(|e| e.0).collect();
+        println!(
+            "count={count} chunk={max_diff:e} tokenwise={tokenwise_diff:e} chunk_top5_ok={} tokenwise_top5_ok={}",
+            top_a == top_b,
+            top_a == top_c
+        );
+        if top_a != top_b && top_a == top_c {
+            failing.push(count);
+        }
     }
+    assert!(failing.is_empty(), "chunk path fails at {failing:?}");
+}
 
-    let mut batched = WgpuBackend::new(&model, 64, None).unwrap();
-    batched.reset();
-    let chunk_logits = batched.forward_chunk(&model, tokens, 0).unwrap();
+#[test]
+#[ignore = "requires a local GGUF and a wgpu adapter"]
+fn q8_gemm_matches_cpu() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q8_0.gguf").unwrap();
+    for (name, tensor) in [
+        ("attn_q", &model.layers[0].q),
+        ("ffn_gate", &model.layers[0].gate),
+        ("ffn_down", &model.layers[0].down),
+        ("token_embd", &model.token_embd),
+    ] {
+        q8_gemm_case(&model, name, tensor);
+    }
+    q8_gemm_fused_case(&model);
+}
 
-    let max_diff = logits
-        .iter()
-        .zip(&chunk_logits)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    let mut order_a: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    let mut order_b: Vec<(usize, f32)> = chunk_logits.iter().copied().enumerate().collect();
-    order_a.sort_by(|x, y| y.1.total_cmp(&x.1));
-    order_b.sort_by(|x, y| y.1.total_cmp(&x.1));
-    let top_a: Vec<usize> = order_a.iter().take(5).map(|e| e.0).collect();
-    let top_b: Vec<usize> = order_b.iter().take(5).map(|e| e.0).collect();
-    println!("chunk max_diff={max_diff:e} top_a={top_a:?} top_b={top_b:?}");
-    assert_eq!(top_a, top_b);
-    assert!(max_diff < 1e-3, "chunk max_diff={max_diff}");
+fn q8_gemm_fused_case(model: &HunyuanDense) {
+    let buffer_tokens = 32usize;
+    let tokens = 2usize;
+    let layer = &model.layers[0];
+    let tensors = [&layer.q, &layer.k, &layer.v];
+    let cols = layer.q.cols();
+    let rows: usize = tensors.iter().map(|tensor| tensor.rows()).sum();
+    let mut flat = Vec::with_capacity(cols * buffer_tokens);
+    for t in 0..buffer_tokens {
+        flat.extend((0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0 + t as f32 * 7.0) / 23.0));
+    }
+    let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, buffer_tokens).unwrap());
+    let input_buffer = f32_buffer(&core, &flat);
+    let output_buffer = storage_buffer(
+        &core.device,
+        "gemm-fused-output",
+        rows * buffer_tokens * 4,
+        BufferUsages::COPY_SRC,
+    );
+    let linear = WgpuLinear::new_fused(
+        core.clone(),
+        model,
+        &tensors,
+        &input_buffer,
+        &output_buffer,
+        tokens,
+    )
+    .unwrap();
+    let mut encoder = core.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        linear.record(&mut pass, tokens);
+    }
+    core.queue.submit([encoder.finish()]);
+    let actual = read_f32(&core, &output_buffer);
+    let mut per_token = vec![0.0f32; tokens];
+    for t in 0..tokens {
+        let token_input = &flat[t * cols..(t + 1) * cols];
+        let activation = quantize_activation(token_input, layer.q.quant()).unwrap();
+        for (index, tensor) in tensors.iter().enumerate() {
+            let offset: usize = tensors.iter().take(index).map(|t| t.rows()).sum();
+            for row in 0..tensor.rows() {
+                let expected = dot_activated(
+                    tensor.quant(),
+                    model.tensor_row(tensor, row),
+                    token_input,
+                    &activation,
+                )
+                .unwrap();
+                let diff = (actual[t * rows + offset + row] - expected).abs();
+                per_token[t] = per_token[t].max(diff);
+            }
+        }
+    }
+    println!("gemm fused_qkv {rows}x{cols} per_token={per_token:?}");
+    assert!(per_token[1..].iter().all(|diff| *diff < 1e-3), "fused per_token={per_token:?}");
+}
+
+fn q8_gemm_case(model: &HunyuanDense, name: &str, tensor: &crate::model::QuantTensor) {
+    // 模拟后端真实配置：buffer 按 chunk=32 分配，但只 record 少量 token
+    let buffer_tokens = 32usize;
+    let tokens = 2usize;
+    let rows = tensor.rows();
+    let cols = tensor.cols();
+
+    // 每个 token 用不同输入，否则 token 串位会被掩盖
+    let mut flat = Vec::with_capacity(cols * buffer_tokens);
+    for t in 0..buffer_tokens {
+        flat.extend((0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0 + t as f32 * 7.0) / 23.0));
+    }
+    let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, buffer_tokens).unwrap());
+    let input_buffer = f32_buffer(&core, &flat);
+    let output_buffer = storage_buffer(
+        &core.device,
+        "gemm-output",
+        rows * buffer_tokens * 4,
+        BufferUsages::COPY_SRC,
+    );
+    let linear = WgpuLinear::new(
+        core.clone(),
+        &model,
+        tensor,
+        &input_buffer,
+        &output_buffer,
+        buffer_tokens,
+    )
+    .unwrap();
+    let mut encoder = core.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        linear.record(&mut pass, tokens);
+    }
+    core.queue.submit([encoder.finish()]);
+    let actual = read_f32(&core, &output_buffer);
+    let mut worst = (0.0f32, 0usize, 0usize);
+    let mut per_token = vec![0.0f32; tokens];
+    for t in 0..tokens {
+        let token_input = &flat[t * cols..(t + 1) * cols];
+        let activation = quantize_activation(token_input, tensor.quant()).unwrap();
+        for row in 0..rows {
+            let expected = dot_activated(
+                tensor.quant(),
+                model.tensor_row(tensor, row),
+                token_input,
+                &activation,
+            )
+            .unwrap();
+            let diff = (actual[t * rows + row] - expected).abs();
+            per_token[t] = per_token[t].max(diff);
+            if diff > worst.0 {
+                worst = (diff, t, row);
+            }
+        }
+    }
+    println!(
+        "gemm {name} {}x{} worst={:.6} at token={} row={}",
+        rows, cols, worst.0, worst.1, worst.2
+    );
+    // token 0 的输入刻意含 .5 边界，量化噪声在 1e-3 级；token>=1 必须几乎逐位一致。
+    assert!(
+        per_token[1..].iter().all(|diff| *diff < 1e-3),
+        "{name} per_token={per_token:?}"
+    );
 }

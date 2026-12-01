@@ -10,7 +10,7 @@ use crate::backend::Backend;
 use crate::model::HunyuanDense;
 
 /// 一次 forward_chunk 最多处理的 token 数。
-pub(super) const CHUNK: usize = 8;
+pub(super) const CHUNK: usize = 32;
 
 struct GpuLayer {
     qkv: WgpuLinear,
@@ -195,7 +195,14 @@ impl WgpuBackend {
                 &gate_up,
                 chunk,
             )?;
-            let down = WgpuLinear::new(core.clone(), model, &layer.down, &activated, &projected, chunk)?;
+            let down = WgpuLinear::new(
+                core.clone(),
+                model,
+                &layer.down,
+                &activated,
+                &projected,
+                chunk,
+            )?;
             let q_norm = weight_buffer(&core, &layer.q_norm);
             let k_norm = weight_buffer(&core, &layer.k_norm);
             let ffn_norm = weight_buffer(&core, &layer.ffn_norm);
@@ -450,7 +457,10 @@ impl Backend for WgpuBackend {
         let hidden = cfg.hidden_size;
         let mut embeddings = vec![0.0f32; count * hidden];
         for (index, token) in tokens.iter().enumerate() {
-            model.embedding(*token, &mut embeddings[index * hidden..(index + 1) * hidden])?;
+            model.embedding(
+                *token,
+                &mut embeddings[index * hidden..(index + 1) * hidden],
+            )?;
         }
         self.core
             .queue
@@ -527,9 +537,7 @@ impl Backend for WgpuBackend {
                     .rope_k
                     .record_xy(&mut pass, cfg.kv_head_count as u32, count as u32);
                 mark!();
-                layer
-                    .kv
-                    .record(&mut pass, &self.core, position, count);
+                layer.kv.record(&mut pass, &self.core, position, count);
                 mark!();
                 layer.o.record(&mut pass, count);
                 mark!();
@@ -537,9 +545,11 @@ impl Backend for WgpuBackend {
                 mark!();
                 layer.gate_up.record(&mut pass, count);
                 mark!();
-                layer
-                    .silu
-                    .record_xy(&mut pass, (cfg.feed_forward_size as u32).div_ceil(64), count as u32);
+                layer.silu.record_xy(
+                    &mut pass,
+                    (cfg.feed_forward_size as u32).div_ceil(64),
+                    count as u32,
+                );
                 mark!();
                 layer.down.record(&mut pass, count);
                 mark!();

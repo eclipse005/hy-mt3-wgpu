@@ -14,7 +14,8 @@ use crate::model::{HunyuanDense, QuantTensor};
 
 const MAX_WEIGHT_CHUNK: usize = 64 * 1024 * 1024;
 const Q8_ROWS_PER_WG: u32 = 8;
-const Q8_WORDS_PER_PAIR: usize = 17;
+const GEMM_BM: u32 = 64;
+const GEMM_BT: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -25,6 +26,7 @@ struct LinearParams {
     block_bytes: u32,
     act_stride: u32,
     out_stride: u32,
+    tokens: u32,
 }
 
 #[repr(C)]
@@ -40,12 +42,14 @@ struct GpuChunk {
     rows: usize,
     quant: QuantType,
     params: Buffer,
+    params_data: LinearParams,
     weight: Buffer,
     bind_group: BindGroup,
 }
 
 pub(super) struct WgpuLinear {
     core: Arc<WgpuCore>,
+    quant: QuantType,
     chunks: Vec<GpuChunk>,
     activation_pipeline: ComputePipeline,
     activation_bind_group: BindGroup,
@@ -194,6 +198,7 @@ impl WgpuLinear {
                 block_bytes: quant.block_bytes() as u32,
                 act_stride,
                 out_stride: rows as u32,
+                tokens: tokens as u32,
             };
             let params = core.device.create_buffer(&BufferDescriptor {
                 label: Some("hy-mt3-linear-params"),
@@ -234,13 +239,14 @@ impl WgpuLinear {
                 rows: chunk_rows,
                 quant,
                 params,
+                params_data,
                 weight,
                 bind_group,
             });
         }
-        let _ = Q8_WORDS_PER_PAIR;
         Ok(Self {
             core,
+            quant,
             chunks,
             activation_pipeline,
             activation_bind_group,
@@ -253,20 +259,32 @@ impl WgpuLinear {
         pass.set_pipeline(&self.activation_pipeline);
         pass.set_bind_group(0, &self.activation_bind_group, &[]);
         pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
+        let gemm = tokens > 1
+            && self.quant == QuantType::Q8_0
+            && std::env::var_os("HY_NO_GEMM").is_none();
         for chunk in &self.chunks {
-            pass.set_pipeline(
-                self.core
-                    .linear_pipelines
-                    .get(&chunk.quant)
-                    .expect("linear pipeline"),
-            );
             pass.set_bind_group(0, &chunk.bind_group, &[]);
-            let groups = if chunk.quant == QuantType::Q8_0 {
-                (chunk.rows as u32).div_ceil(Q8_ROWS_PER_WG)
+            if gemm {
+                pass.set_pipeline(&self.core.gemm_pipeline);
+                pass.dispatch_workgroups(
+                    (chunk.rows as u32).div_ceil(GEMM_BM),
+                    tokens.div_ceil(GEMM_BT),
+                    1,
+                );
             } else {
-                chunk.rows as u32
-            };
-            pass.dispatch_workgroups(groups, tokens, 1);
+                pass.set_pipeline(
+                    self.core
+                        .linear_pipelines
+                        .get(&chunk.quant)
+                        .expect("linear pipeline"),
+                );
+                let groups = if chunk.quant == QuantType::Q8_0 {
+                    (chunk.rows as u32).div_ceil(Q8_ROWS_PER_WG)
+                } else {
+                    chunk.rows as u32
+                };
+                pass.dispatch_workgroups(groups, tokens, 1);
+            }
         }
     }
 }
