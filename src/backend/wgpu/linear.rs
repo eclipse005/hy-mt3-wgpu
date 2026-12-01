@@ -50,6 +50,7 @@ struct LinearParams {
     act_stride: u32,
     out_stride: u32,
     tokens: u32,
+    scales_stride: u32,
 }
 
 #[repr(C)]
@@ -67,6 +68,7 @@ struct GpuChunk {
     params: Buffer,
     params_data: LinearParams,
     weight: Buffer,
+    weight_scale: Buffer,
     bind_group: BindGroup,
 }
 
@@ -79,31 +81,56 @@ pub(super) struct WgpuLinear {
     activation_blocks: u32,
 }
 
-// Q8_0 权重在加载期重排：每两个相邻 block（68 B）排成
-// word[0] = d0 | d1 << 16，word[1..8] = qs0，word[9..16] = qs1，
-// 使 qs 全程 4 字节对齐，字节数与 GGUF 原始布局完全一致。
-fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+/// Q8_0 权重在加载期重排成「每行三段、每段 4 字（16 字节）对齐」：
+///
+/// ```text
+/// 行 r 的 qs：   [pair 0..num_pairs) 的 block 2p   (8 字)
+///                [pair 0..num_pairs) 的 block 2p+1 (8 字)
+/// 行 r 的 scale：[pair 0..num_pairs) 的 d0|d1<<16,  补齐到 4 的倍数
+/// ```
+///
+/// 这样 kernel 用 `vec4<u32>` 一次 load 取回 16 个权重，而不是 4 次标量 load。
+/// 字数和 GGUF 原始 34 B/block 完全一致（scale 段补齐最多每行 +12 字节）。
+fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let blocks = cols / 32;
     let num_pairs = blocks.div_ceil(2);
+    let scales_stride = num_pairs.div_ceil(4) * 4;
     let src_row_bytes = blocks * 34;
-    let mut dst = vec![0u8; rows * num_pairs * 68];
+    let qs_row_words = num_pairs * 16;
+    let mut qs = vec![0u32; rows * qs_row_words];
+    let mut scales = vec![0u32; rows * scales_stride];
     for row in 0..rows {
         let src_row = &data[row * src_row_bytes..(row + 1) * src_row_bytes];
-        let dst_row = &mut dst[row * num_pairs * 68..(row + 1) * num_pairs * 68];
+        let qs_row = &mut qs[row * qs_row_words..(row + 1) * qs_row_words];
+        let scale_row = &mut scales[row * scales_stride..(row + 1) * scales_stride];
         for pair in 0..num_pairs {
             let lo = pair * 2;
-            let dst_pair = &mut dst_row[pair * 68..(pair + 1) * 68];
-            let src_lo = &src_row[lo * 34..(lo + 1) * 34];
-            dst_pair[0..2].copy_from_slice(&src_lo[0..2]);
-            dst_pair[4..36].copy_from_slice(&src_lo[2..34]);
-            if lo + 1 < blocks {
-                let src_hi = &src_row[(lo + 1) * 34..(lo + 2) * 34];
-                dst_pair[2..4].copy_from_slice(&src_hi[0..2]);
-                dst_pair[36..68].copy_from_slice(&src_hi[2..34]);
+            let hi = lo + 1;
+            let lo_block = &src_row[lo * 34..(lo + 1) * 34];
+            let mut scale_word = u32::from(u16::from_le_bytes([lo_block[0], lo_block[1]]));
+            if hi < blocks {
+                let hi_block = &src_row[hi * 34..(hi + 1) * 34];
+                scale_word |= u32::from(u16::from_le_bytes([hi_block[0], hi_block[1]])) << 16;
+                for word in 0..8 {
+                    let at = hi_block[2 + word * 4..2 + word * 4 + 4].try_into().unwrap();
+                    qs_row[num_pairs * 8 + pair * 8 + word] = u32::from_le_bytes(at);
+                }
             }
+            for word in 0..8 {
+                let at = lo_block[2 + word * 4..2 + word * 4 + 4].try_into().unwrap();
+                qs_row[pair * 8 + word] = u32::from_le_bytes(at);
+            }
+            scale_row[pair] = scale_word;
         }
     }
-    dst
+    (
+        bytemuck::cast_slice(&qs).to_vec(),
+        bytemuck::cast_slice(&scales).to_vec(),
+    )
+}
+
+fn round_up(value: usize, align: usize) -> usize {
+    value.div_ceil(align) * align
 }
 
 impl WgpuLinear {
@@ -144,8 +171,10 @@ impl WgpuLinear {
             rows += tensor.rows();
             data.extend_from_slice(model.tensor_data(tensor));
         }
+        let num_pairs = (cols / 32).div_ceil(2);
+        let scales_stride = round_up(num_pairs, 4);
         let gpu_row_bytes = if quant == QuantType::Q8_0 {
-            (cols / 32).div_ceil(2) * 68
+            num_pairs * 16 * 4
         } else {
             row_bytes
         };
@@ -201,12 +230,12 @@ impl WgpuLinear {
         for row_start in (0..rows).step_by(rows_per_chunk) {
             let chunk_rows = rows_per_chunk.min(rows - row_start);
             let raw = &data[row_start * row_bytes..(row_start + chunk_rows) * row_bytes];
-            let mut bytes = if quant == QuantType::Q8_0 {
+            let (mut bytes, scale_bytes) = if quant == QuantType::Q8_0 {
                 repack_q8_0(raw, chunk_rows, cols)
             } else {
-                raw.to_vec()
+                (raw.to_vec(), Vec::new())
             };
-            bytes.resize(bytes.len().div_ceil(4) * 4, 0);
+            bytes.resize(round_up(bytes.len(), 16).max(16), 0);
             let weight = storage_buffer(
                 &core.device,
                 "hy-mt3-linear-weight",
@@ -214,6 +243,20 @@ impl WgpuLinear {
                 BufferUsages::COPY_DST,
             );
             core.queue.write_buffer(&weight, 0, &bytes);
+            let weight_scale = if quant == QuantType::Q8_0 {
+                let mut scales = scale_bytes;
+                scales.resize(round_up(scales.len(), 16).max(16), 0);
+                let buffer = storage_buffer(
+                    &core.device,
+                    "hy-mt3-linear-weight-scale",
+                    scales.len(),
+                    BufferUsages::COPY_DST,
+                );
+                core.queue.write_buffer(&buffer, 0, &scales);
+                buffer
+            } else {
+                core.dummy_u32.clone()
+            };
             let params_data = LinearParams {
                 cols: cols as u32,
                 rows: chunk_rows as u32,
@@ -222,6 +265,7 @@ impl WgpuLinear {
                 act_stride,
                 out_stride: rows as u32,
                 tokens: tokens as u32,
+                scales_stride: scales_stride as u32,
             };
             let params = core.device.create_buffer(&BufferDescriptor {
                 label: Some("hy-mt3-linear-params"),
@@ -255,6 +299,10 @@ impl WgpuLinear {
                         binding: 4,
                         resource: core.tables.as_entire_binding(),
                     },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: weight_scale.as_entire_binding(),
+                    },
                 ],
             });
             chunks.push(GpuChunk {
@@ -264,6 +312,7 @@ impl WgpuLinear {
                 params,
                 params_data,
                 weight,
+                weight_scale,
                 bind_group,
             });
         }
@@ -282,6 +331,15 @@ impl WgpuLinear {
         pass.set_pipeline(&self.activation_pipeline);
         pass.set_bind_group(0, &self.activation_bind_group, &[]);
         pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
+        if std::env::var_os("HY_DUMP_PARAMS").is_some() {
+            for chunk in &self.chunks {
+                let p = chunk.params_data;
+                eprintln!(
+                    "DUMP chunk_rows={} row_offset={} cols={} act_stride={} out_stride={} scales_stride={} tokens={}",
+                    chunk.rows, p.row_offset, p.cols, p.act_stride, p.out_stride, p.scales_stride, tokens
+                );
+            }
+        }
         let gemm = tokens > 1
             && self.quant == QuantType::Q8_0
             && self.core.gemm_pipeline.is_some()

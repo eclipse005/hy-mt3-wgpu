@@ -1,8 +1,10 @@
 use crate::gguf::QuantType;
 
-// Q8_0 的激活量化布局与权重不同：每 32 个元素 = 9 个 u32（1 个 scale + 8 个打包 int8），
-// 以便 decode linear 直接用 dot4I8Packed 做整数点积。
-const Q8_0_ACT_WORDS_PER_BLOCK: u32 = 9;
+// Q8_0 的激活量化布局：每 32 个元素 = 12 个 u32
+//   [0] f32 scale，[1..4) 填充，[4..12) 8 个打包 int8
+// 8 个 qs 字落在 16 字节边界上，kernel 才能用 vec4<u32> 一次 load 4 个字。
+pub(crate) const Q8_0_ACT_WORDS_PER_BLOCK: u32 = 12;
+pub(crate) const Q8_0_ACT_QS_OFFSET: u32 = 4;
 
 pub fn activation_words(quant: QuantType, cols: usize) -> usize {
     match quant {
@@ -149,7 +151,7 @@ fn quantize_activation(
     shared_q[lane] = clamp(i32(rounded), -127, 127);
     workgroupBarrier();
 
-    let packed_base = token * (params.cols / 32u) * 9u + block * 9u;
+    let packed_base = token * (params.cols / 32u) * 12u + block * 12u;
     if (lane == 0u) {
         output[packed_base] = bitcast<u32>(shared_d);
     }
@@ -159,7 +161,7 @@ fn quantize_activation(
         let b1 = u32(shared_q[idx + 1u]) & 0xffu;
         let b2 = u32(shared_q[idx + 2u]) & 0xffu;
         let b3 = u32(shared_q[idx + 3u]) & 0xffu;
-        output[packed_base + 1u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        output[packed_base + 4u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
     }
 }
 "#;

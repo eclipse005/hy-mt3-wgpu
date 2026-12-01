@@ -8,6 +8,462 @@ pub fn entry_point(quant: QuantType) -> &'static str {
     }
 }
 
+const Q8_COMMON: &str = r#"    struct Params {
+        cols: u32,
+        rows: u32,
+        row_offset: u32,
+        block_bytes: u32,
+        act_stride: u32,
+        out_stride: u32,
+        tokens: u32,
+        scales_stride: u32,
+    };
+
+    @group(0) @binding(0) var<uniform> params: Params;
+    @group(0) @binding(1) var<storage, read> input: array<vec4<u32>>;
+    @group(0) @binding(2) var<storage, read> weight: array<vec4<u32>>;
+    @group(0) @binding(3) var<storage, read_write> output: array<u32>;
+    @group(0) @binding(4) var<storage, read> tables: array<u32>;
+    @group(0) @binding(5) var<storage, read> weight_scale: array<u32>;
+
+    const ACT_VEC4_PER_BLOCK: u32 = 3u;
+    var<workgroup> partial: array<f32, 256>;
+
+    // 一个 vec4 = 4 个 int8 = 4 个权重
+    fn dot4(w: vec4<u32>, x: vec4<u32>) -> i32 {
+        return dot4I8Packed(w.x, x.x) + dot4I8Packed(w.y, x.y)
+             + dot4I8Packed(w.z, x.z) + dot4I8Packed(w.w, x.w);
+    }"#;
+
+const Q8_DECODE: &str = r#"
+    const ROWS_PER_WG: u32 = 8u;
+    const LANES_PER_ROW: u32 = 32u;
+    const TILE_BLOCKS: u32 = 64u;
+    var<workgroup> x_smem: array<vec4<u32>, 192>;
+
+    // 2 个 lane 摊一个 32 权重 block（各 1 个 vec4 = 16 个权重），warp 一轮 16 块。
+    @compute @workgroup_size(256, 1, 1)
+    fn linear_q8_dp4a(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_in_wg = lid / LANES_PER_ROW;
+        let lane = lid % LANES_PER_ROW;
+        let row = group.x * ROWS_PER_WG + row_in_wg;
+        let valid = row < params.rows;
+        let total_blocks = params.cols / 32u;
+        let num_pairs = (total_blocks + 1u) / 2u;
+        let blk_slot = lane >> 1u;
+        let word_half = lane & 1u;
+        let qs_row = row * (num_pairs * 4u);
+        let scale_row = row * params.scales_stride;
+        let act_base = group.y * (params.act_stride / 4u);
+
+        var acc = 0.0;
+        for (var tile_start = 0u; tile_start < total_blocks; tile_start += TILE_BLOCKS) {
+            let tile_blocks = min(TILE_BLOCKS, total_blocks - tile_start);
+            let tile_vec4 = tile_blocks * ACT_VEC4_PER_BLOCK;
+            let src = act_base + tile_start * ACT_VEC4_PER_BLOCK;
+            for (var i = lid; i < tile_vec4; i += 256u) {
+                x_smem[i] = input[src + i];
+            }
+            workgroupBarrier();
+            if (valid) {
+                for (var local_blk = blk_slot; local_blk < tile_blocks; local_blk += 16u) {
+                    let global_blk = tile_start + local_blk;
+                    let pair = global_blk >> 1u;
+                    let hi = global_blk & 1u;
+                    let s = unpack2x16float(weight_scale[scale_row + pair]);
+                    let d_w = select(s.x, s.y, hi == 1u);
+                    let w = weight[qs_row + hi * (num_pairs * 2u) + pair * 2u + word_half];
+                    let x = x_smem[local_blk * ACT_VEC4_PER_BLOCK + 1u + word_half];
+                    let d_x = bitcast<f32>(x_smem[local_blk * ACT_VEC4_PER_BLOCK].x);
+                    acc += f32(dot4(w, x)) * (d_w * d_x);
+                }
+            }
+            workgroupBarrier();
+        }
+
+        partial[lid] = acc;
+        workgroupBarrier();
+        for (var stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { partial[lid] += partial[lid + stride]; }
+            workgroupBarrier();
+        }
+        if (valid && lane == 0u) {
+            output[group.y * params.out_stride + params.row_offset + row] = bitcast<u32>(partial[lid]);
+        }
+    }"#;
+
+const Q8_GEMM: &str = r#"
+    const GEMM_BM: u32 = 64u;
+    const GEMM_BT: u32 = 32u;
+
+    // 每线程 4 行 x 4 token；一个 weight vec4 被 4 个 token 复用。
+    @compute @workgroup_size(16, 8, 1)
+    fn linear_q8_gemm(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_slot = lid / 8u;
+        let token_slot = lid % 8u;
+        let row0 = group.x * GEMM_BM + row_slot * 4u;
+        let token0 = group.y * GEMM_BT + token_slot * 4u;
+        let np = (params.cols / 32u + 1u) / 2u;
+        let last_row = params.rows - 1u;
+        let last_token = params.tokens - 1u;
+        let at0 = min(token0 + 0u, last_token) * (params.act_stride / 4u);
+        let at1 = min(token0 + 1u, last_token) * (params.act_stride / 4u);
+        let at2 = min(token0 + 2u, last_token) * (params.act_stride / 4u);
+        let at3 = min(token0 + 3u, last_token) * (params.act_stride / 4u);
+        let out_base = min(token0, last_token) * params.out_stride + params.row_offset + row0;
+
+        var acc0u = vec4<f32>(0.0);
+        var acc1u = vec4<f32>(0.0);
+        var acc2u = vec4<f32>(0.0);
+        var acc3u = vec4<f32>(0.0);
+
+        for (var pair = 0u; pair < np; pair++) {
+            for (var hi = 0u; hi < 2u; hi++) {
+                let blk = pair * 2u + hi;
+                let a0 = input[at0 + blk * ACT_VEC4_PER_BLOCK + 1u];
+                let a0h = input[at0 + blk * ACT_VEC4_PER_BLOCK + 2u];
+                let a1 = input[at1 + blk * ACT_VEC4_PER_BLOCK + 1u];
+                let a1h = input[at1 + blk * ACT_VEC4_PER_BLOCK + 2u];
+                let a2 = input[at2 + blk * ACT_VEC4_PER_BLOCK + 1u];
+                let a2h = input[at2 + blk * ACT_VEC4_PER_BLOCK + 2u];
+                let a3 = input[at3 + blk * ACT_VEC4_PER_BLOCK + 1u];
+                let a3h = input[at3 + blk * ACT_VEC4_PER_BLOCK + 2u];
+                let dx = vec4<f32>(
+                    bitcast<f32>(input[at0 + blk * ACT_VEC4_PER_BLOCK].x),
+                    bitcast<f32>(input[at1 + blk * ACT_VEC4_PER_BLOCK].x),
+                    bitcast<f32>(input[at2 + blk * ACT_VEC4_PER_BLOCK].x),
+                    bitcast<f32>(input[at3 + blk * ACT_VEC4_PER_BLOCK].x),
+                );
+            let qr0u = min(row0 + 0u, last_row) * params.scales_stride;
+            let wr0 = min(row0 + 0u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w0l = weight[wr0];
+            let w0h = weight[wr0 + 1u];
+            let s0u = unpack2x16float(weight_scale[qr0u + pair]);
+            let dw0u = select(s0u.x, s0u.y, hi == 1u);
+            let i0u = vec4<i32>(
+                dot4(w0l, a0) + dot4(w0h, a0h),
+                dot4(w0l, a1) + dot4(w0h, a1h),
+                dot4(w0l, a2) + dot4(w0h, a2h),
+                dot4(w0l, a3) + dot4(w0h, a3h),
+            );
+            acc0u += vec4<f32>(i0u) * (dw0u * dx);
+            let qr1u = min(row0 + 1u, last_row) * params.scales_stride;
+            let wr1 = min(row0 + 1u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w1l = weight[wr1];
+            let w1h = weight[wr1 + 1u];
+            let s1u = unpack2x16float(weight_scale[qr1u + pair]);
+            let dw1u = select(s1u.x, s1u.y, hi == 1u);
+            let i1u = vec4<i32>(
+                dot4(w1l, a0) + dot4(w1h, a0h),
+                dot4(w1l, a1) + dot4(w1h, a1h),
+                dot4(w1l, a2) + dot4(w1h, a2h),
+                dot4(w1l, a3) + dot4(w1h, a3h),
+            );
+            acc1u += vec4<f32>(i1u) * (dw1u * dx);
+            let qr2u = min(row0 + 2u, last_row) * params.scales_stride;
+            let wr2 = min(row0 + 2u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w2l = weight[wr2];
+            let w2h = weight[wr2 + 1u];
+            let s2u = unpack2x16float(weight_scale[qr2u + pair]);
+            let dw2u = select(s2u.x, s2u.y, hi == 1u);
+            let i2u = vec4<i32>(
+                dot4(w2l, a0) + dot4(w2h, a0h),
+                dot4(w2l, a1) + dot4(w2h, a1h),
+                dot4(w2l, a2) + dot4(w2h, a2h),
+                dot4(w2l, a3) + dot4(w2h, a3h),
+            );
+            acc2u += vec4<f32>(i2u) * (dw2u * dx);
+            let qr3u = min(row0 + 3u, last_row) * params.scales_stride;
+            let wr3 = min(row0 + 3u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w3l = weight[wr3];
+            let w3h = weight[wr3 + 1u];
+            let s3u = unpack2x16float(weight_scale[qr3u + pair]);
+            let dw3u = select(s3u.x, s3u.y, hi == 1u);
+            let i3u = vec4<i32>(
+                dot4(w3l, a0) + dot4(w3h, a0h),
+                dot4(w3l, a1) + dot4(w3h, a1h),
+                dot4(w3l, a2) + dot4(w3h, a2h),
+                dot4(w3l, a3) + dot4(w3h, a3h),
+            );
+            acc3u += vec4<f32>(i3u) * (dw3u * dx);
+            }
+        }
+
+        if (row0 < params.rows) {
+            output[out_base + 0u * params.out_stride + 0u] = bitcast<u32>(acc0u.x);
+            output[out_base + 1u * params.out_stride + 0u] = bitcast<u32>(acc0u.y);
+            output[out_base + 2u * params.out_stride + 0u] = bitcast<u32>(acc0u.z);
+            output[out_base + 3u * params.out_stride + 0u] = bitcast<u32>(acc0u.w);
+        }
+        if (row0 + 1u < params.rows) {
+            output[out_base + 0u * params.out_stride + 1u] = bitcast<u32>(acc1u.x);
+            output[out_base + 1u * params.out_stride + 1u] = bitcast<u32>(acc1u.y);
+            output[out_base + 2u * params.out_stride + 1u] = bitcast<u32>(acc1u.z);
+            output[out_base + 3u * params.out_stride + 1u] = bitcast<u32>(acc1u.w);
+        }
+        if (row0 + 2u < params.rows) {
+            output[out_base + 0u * params.out_stride + 2u] = bitcast<u32>(acc2u.x);
+            output[out_base + 1u * params.out_stride + 2u] = bitcast<u32>(acc2u.y);
+            output[out_base + 2u * params.out_stride + 2u] = bitcast<u32>(acc2u.z);
+            output[out_base + 3u * params.out_stride + 2u] = bitcast<u32>(acc2u.w);
+        }
+        if (row0 + 3u < params.rows) {
+            output[out_base + 0u * params.out_stride + 3u] = bitcast<u32>(acc3u.x);
+            output[out_base + 1u * params.out_stride + 3u] = bitcast<u32>(acc3u.y);
+            output[out_base + 2u * params.out_stride + 3u] = bitcast<u32>(acc3u.z);
+            output[out_base + 3u * params.out_stride + 3u] = bitcast<u32>(acc3u.w);
+        }
+    }"#;
+
+const Q8_GEMM_WIDE: &str = r#"
+    const GEMM_BM: u32 = 128u;
+    const GEMM_BT: u32 = 32u;
+
+    // 每线程 8 行 x 4 token；一个 weight vec4 被 4 个 token 复用。
+    @compute @workgroup_size(16, 8, 1)
+    fn linear_q8_gemm_wide(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let row_slot = lid / 8u;
+        let token_slot = lid % 8u;
+        let row0 = group.x * GEMM_BM + row_slot * 8u;
+        let token0 = group.y * GEMM_BT + token_slot * 4u;
+        let np = (params.cols / 32u + 1u) / 2u;
+        let last_row = params.rows - 1u;
+        let last_token = params.tokens - 1u;
+        let at0 = min(token0 + 0u, last_token) * (params.act_stride / 4u);
+        let at1 = min(token0 + 1u, last_token) * (params.act_stride / 4u);
+        let at2 = min(token0 + 2u, last_token) * (params.act_stride / 4u);
+        let at3 = min(token0 + 3u, last_token) * (params.act_stride / 4u);
+        let out_base = min(token0, last_token) * params.out_stride + params.row_offset + row0;
+
+        var acc0u = vec4<f32>(0.0);
+        var acc1u = vec4<f32>(0.0);
+        var acc2u = vec4<f32>(0.0);
+        var acc3u = vec4<f32>(0.0);
+        var acc4u = vec4<f32>(0.0);
+        var acc5u = vec4<f32>(0.0);
+        var acc6u = vec4<f32>(0.0);
+        var acc7u = vec4<f32>(0.0);
+
+        for (var pair = 0u; pair < np; pair++) {
+            for (var hi = 0u; hi < 2u; hi++) {
+                let blk = pair * 2u + hi;
+                let a0 = input[at0 + blk * ACT_VEC4_PER_BLOCK + 1u];
+                let a0h = input[at0 + blk * ACT_VEC4_PER_BLOCK + 2u];
+                let a1 = input[at1 + blk * ACT_VEC4_PER_BLOCK + 1u];
+                let a1h = input[at1 + blk * ACT_VEC4_PER_BLOCK + 2u];
+                let a2 = input[at2 + blk * ACT_VEC4_PER_BLOCK + 1u];
+                let a2h = input[at2 + blk * ACT_VEC4_PER_BLOCK + 2u];
+                let a3 = input[at3 + blk * ACT_VEC4_PER_BLOCK + 1u];
+                let a3h = input[at3 + blk * ACT_VEC4_PER_BLOCK + 2u];
+                let dx = vec4<f32>(
+                    bitcast<f32>(input[at0 + blk * ACT_VEC4_PER_BLOCK].x),
+                    bitcast<f32>(input[at1 + blk * ACT_VEC4_PER_BLOCK].x),
+                    bitcast<f32>(input[at2 + blk * ACT_VEC4_PER_BLOCK].x),
+                    bitcast<f32>(input[at3 + blk * ACT_VEC4_PER_BLOCK].x),
+                );
+            let qr0u = min(row0 + 0u, last_row) * params.scales_stride;
+            let wr0 = min(row0 + 0u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w0l = weight[wr0];
+            let w0h = weight[wr0 + 1u];
+            let s0u = unpack2x16float(weight_scale[qr0u + pair]);
+            let dw0u = select(s0u.x, s0u.y, hi == 1u);
+            let i0u = vec4<i32>(
+                dot4(w0l, a0) + dot4(w0h, a0h),
+                dot4(w0l, a1) + dot4(w0h, a1h),
+                dot4(w0l, a2) + dot4(w0h, a2h),
+                dot4(w0l, a3) + dot4(w0h, a3h),
+            );
+            acc0u += vec4<f32>(i0u) * (dw0u * dx);
+            let qr1u = min(row0 + 1u, last_row) * params.scales_stride;
+            let wr1 = min(row0 + 1u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w1l = weight[wr1];
+            let w1h = weight[wr1 + 1u];
+            let s1u = unpack2x16float(weight_scale[qr1u + pair]);
+            let dw1u = select(s1u.x, s1u.y, hi == 1u);
+            let i1u = vec4<i32>(
+                dot4(w1l, a0) + dot4(w1h, a0h),
+                dot4(w1l, a1) + dot4(w1h, a1h),
+                dot4(w1l, a2) + dot4(w1h, a2h),
+                dot4(w1l, a3) + dot4(w1h, a3h),
+            );
+            acc1u += vec4<f32>(i1u) * (dw1u * dx);
+            let qr2u = min(row0 + 2u, last_row) * params.scales_stride;
+            let wr2 = min(row0 + 2u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w2l = weight[wr2];
+            let w2h = weight[wr2 + 1u];
+            let s2u = unpack2x16float(weight_scale[qr2u + pair]);
+            let dw2u = select(s2u.x, s2u.y, hi == 1u);
+            let i2u = vec4<i32>(
+                dot4(w2l, a0) + dot4(w2h, a0h),
+                dot4(w2l, a1) + dot4(w2h, a1h),
+                dot4(w2l, a2) + dot4(w2h, a2h),
+                dot4(w2l, a3) + dot4(w2h, a3h),
+            );
+            acc2u += vec4<f32>(i2u) * (dw2u * dx);
+            let qr3u = min(row0 + 3u, last_row) * params.scales_stride;
+            let wr3 = min(row0 + 3u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w3l = weight[wr3];
+            let w3h = weight[wr3 + 1u];
+            let s3u = unpack2x16float(weight_scale[qr3u + pair]);
+            let dw3u = select(s3u.x, s3u.y, hi == 1u);
+            let i3u = vec4<i32>(
+                dot4(w3l, a0) + dot4(w3h, a0h),
+                dot4(w3l, a1) + dot4(w3h, a1h),
+                dot4(w3l, a2) + dot4(w3h, a2h),
+                dot4(w3l, a3) + dot4(w3h, a3h),
+            );
+            acc3u += vec4<f32>(i3u) * (dw3u * dx);
+            let qr4u = min(row0 + 4u, last_row) * params.scales_stride;
+            let wr4 = min(row0 + 4u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w4l = weight[wr4];
+            let w4h = weight[wr4 + 1u];
+            let s4u = unpack2x16float(weight_scale[qr4u + pair]);
+            let dw4u = select(s4u.x, s4u.y, hi == 1u);
+            let i4u = vec4<i32>(
+                dot4(w4l, a0) + dot4(w4h, a0h),
+                dot4(w4l, a1) + dot4(w4h, a1h),
+                dot4(w4l, a2) + dot4(w4h, a2h),
+                dot4(w4l, a3) + dot4(w4h, a3h),
+            );
+            acc4u += vec4<f32>(i4u) * (dw4u * dx);
+            let qr5u = min(row0 + 5u, last_row) * params.scales_stride;
+            let wr5 = min(row0 + 5u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w5l = weight[wr5];
+            let w5h = weight[wr5 + 1u];
+            let s5u = unpack2x16float(weight_scale[qr5u + pair]);
+            let dw5u = select(s5u.x, s5u.y, hi == 1u);
+            let i5u = vec4<i32>(
+                dot4(w5l, a0) + dot4(w5h, a0h),
+                dot4(w5l, a1) + dot4(w5h, a1h),
+                dot4(w5l, a2) + dot4(w5h, a2h),
+                dot4(w5l, a3) + dot4(w5h, a3h),
+            );
+            acc5u += vec4<f32>(i5u) * (dw5u * dx);
+            let qr6u = min(row0 + 6u, last_row) * params.scales_stride;
+            let wr6 = min(row0 + 6u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w6l = weight[wr6];
+            let w6h = weight[wr6 + 1u];
+            let s6u = unpack2x16float(weight_scale[qr6u + pair]);
+            let dw6u = select(s6u.x, s6u.y, hi == 1u);
+            let i6u = vec4<i32>(
+                dot4(w6l, a0) + dot4(w6h, a0h),
+                dot4(w6l, a1) + dot4(w6h, a1h),
+                dot4(w6l, a2) + dot4(w6h, a2h),
+                dot4(w6l, a3) + dot4(w6h, a3h),
+            );
+            acc6u += vec4<f32>(i6u) * (dw6u * dx);
+            let qr7u = min(row0 + 7u, last_row) * params.scales_stride;
+            let wr7 = min(row0 + 7u, last_row) * (np * 4u) + hi * (np * 2u) + pair * 2u;
+            let w7l = weight[wr7];
+            let w7h = weight[wr7 + 1u];
+            let s7u = unpack2x16float(weight_scale[qr7u + pair]);
+            let dw7u = select(s7u.x, s7u.y, hi == 1u);
+            let i7u = vec4<i32>(
+                dot4(w7l, a0) + dot4(w7h, a0h),
+                dot4(w7l, a1) + dot4(w7h, a1h),
+                dot4(w7l, a2) + dot4(w7h, a2h),
+                dot4(w7l, a3) + dot4(w7h, a3h),
+            );
+            acc7u += vec4<f32>(i7u) * (dw7u * dx);
+            }
+        }
+
+        if (row0 < params.rows) {
+            output[out_base + 0u * params.out_stride + 0u] = bitcast<u32>(acc0u.x);
+            output[out_base + 1u * params.out_stride + 0u] = bitcast<u32>(acc0u.y);
+            output[out_base + 2u * params.out_stride + 0u] = bitcast<u32>(acc0u.z);
+            output[out_base + 3u * params.out_stride + 0u] = bitcast<u32>(acc0u.w);
+        }
+        if (row0 + 1u < params.rows) {
+            output[out_base + 0u * params.out_stride + 1u] = bitcast<u32>(acc1u.x);
+            output[out_base + 1u * params.out_stride + 1u] = bitcast<u32>(acc1u.y);
+            output[out_base + 2u * params.out_stride + 1u] = bitcast<u32>(acc1u.z);
+            output[out_base + 3u * params.out_stride + 1u] = bitcast<u32>(acc1u.w);
+        }
+        if (row0 + 2u < params.rows) {
+            output[out_base + 0u * params.out_stride + 2u] = bitcast<u32>(acc2u.x);
+            output[out_base + 1u * params.out_stride + 2u] = bitcast<u32>(acc2u.y);
+            output[out_base + 2u * params.out_stride + 2u] = bitcast<u32>(acc2u.z);
+            output[out_base + 3u * params.out_stride + 2u] = bitcast<u32>(acc2u.w);
+        }
+        if (row0 + 3u < params.rows) {
+            output[out_base + 0u * params.out_stride + 3u] = bitcast<u32>(acc3u.x);
+            output[out_base + 1u * params.out_stride + 3u] = bitcast<u32>(acc3u.y);
+            output[out_base + 2u * params.out_stride + 3u] = bitcast<u32>(acc3u.z);
+            output[out_base + 3u * params.out_stride + 3u] = bitcast<u32>(acc3u.w);
+        }
+        if (row0 + 4u < params.rows) {
+            output[out_base + 0u * params.out_stride + 4u] = bitcast<u32>(acc4u.x);
+            output[out_base + 1u * params.out_stride + 4u] = bitcast<u32>(acc4u.y);
+            output[out_base + 2u * params.out_stride + 4u] = bitcast<u32>(acc4u.z);
+            output[out_base + 3u * params.out_stride + 4u] = bitcast<u32>(acc4u.w);
+        }
+        if (row0 + 5u < params.rows) {
+            output[out_base + 0u * params.out_stride + 5u] = bitcast<u32>(acc5u.x);
+            output[out_base + 1u * params.out_stride + 5u] = bitcast<u32>(acc5u.y);
+            output[out_base + 2u * params.out_stride + 5u] = bitcast<u32>(acc5u.z);
+            output[out_base + 3u * params.out_stride + 5u] = bitcast<u32>(acc5u.w);
+        }
+        if (row0 + 6u < params.rows) {
+            output[out_base + 0u * params.out_stride + 6u] = bitcast<u32>(acc6u.x);
+            output[out_base + 1u * params.out_stride + 6u] = bitcast<u32>(acc6u.y);
+            output[out_base + 2u * params.out_stride + 6u] = bitcast<u32>(acc6u.z);
+            output[out_base + 3u * params.out_stride + 6u] = bitcast<u32>(acc6u.w);
+        }
+        if (row0 + 7u < params.rows) {
+            output[out_base + 0u * params.out_stride + 7u] = bitcast<u32>(acc7u.x);
+            output[out_base + 1u * params.out_stride + 7u] = bitcast<u32>(acc7u.y);
+            output[out_base + 2u * params.out_stride + 7u] = bitcast<u32>(acc7u.z);
+            output[out_base + 3u * params.out_stride + 7u] = bitcast<u32>(acc7u.w);
+        }
+    }"#;
+
+pub fn gemm_shader_source() -> String {
+    format!("{Q8_COMMON}\n{Q8_GEMM}")
+}
+
+pub fn gemm_wide_shader_source() -> String {
+    format!("{Q8_COMMON}\n{Q8_GEMM_WIDE}")
+}
+
+fn q8_0_dp4a_shader() -> String {
+    format!("{Q8_COMMON}\n{Q8_DECODE}")
+}
+
+/// `dot4I8Packed` 需要 Vulkan 的 integer dot product 扩展，而 wgpu 30 既没有对应
+/// feature flag 也查不到适配器能力，所以只能「试着建 pipeline、失败就用这个标量
+/// 回退」。两者结构完全一致，只有点积函数不同。
+pub fn q8_0_scalar_shader() -> String {
+    const DOT4I8: &str = r#"
+
+fn dot4i8(w: u32, x: u32) -> i32 {
+    var acc = 0;
+    for (var k = 0u; k < 4u; k++) {
+        let shift = k * 8u;
+        let wb = (w >> shift) & 0xffu;
+        let xb = (x >> shift) & 0xffu;
+        acc += select(i32(wb), i32(wb) - 256, wb >= 128u)
+             * select(i32(xb), i32(xb) - 256, xb >= 128u);
+    }
+    return acc;
+}"#;
+    format!(
+        "{}\n{}\n{}",
+        Q8_COMMON.replace("dot4I8Packed(", "dot4i8("),
+        Q8_DECODE,
+        DOT4I8
+    )
+}
+
 pub fn shader_source(quant: QuantType) -> String {
     if quant == QuantType::Q8_0 {
         return q8_0_dp4a_shader();
@@ -33,6 +489,7 @@ struct Params {{
     act_stride: u32,
     out_stride: u32,
     tokens: u32,
+    scales_stride: u32,
 }};
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -187,492 +644,4 @@ fn linear(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
 "#
     );
     format!("{}\n{body}", super::wgsl_common::HALF_TO_F32)
-}
-
-fn q8_0_dp4a_shader() -> String {
-    r#"
-struct Params {
-    cols: u32,
-    rows: u32,
-    row_offset: u32,
-    block_bytes: u32,
-    act_stride: u32,
-    out_stride: u32,
-};
-
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> input: array<u32>;
-@group(0) @binding(2) var<storage, read> weight: array<u32>;
-@group(0) @binding(3) var<storage, read_write> output: array<u32>;
-@group(0) @binding(4) var<storage, read> tables: array<u32>;
-
-const ROWS_PER_WG: u32 = 8u;
-const LANES_PER_ROW: u32 = 32u;
-const TILE_BLOCKS: u32 = 64u;
-const ACT_WORDS_PER_BLOCK: u32 = 9u;
-const WORDS_PER_PAIR: u32 = 17u;
-
-var<workgroup> x_smem: array<u32, 576>;
-var<workgroup> partial: array<f32, 256>;
-
-@compute @workgroup_size(256, 1, 1)
-fn linear_q8_dp4a(
-    @builtin(workgroup_id) group: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let row_in_wg = lid / LANES_PER_ROW;
-    let lane = lid % LANES_PER_ROW;
-    let row = group.x * ROWS_PER_WG + row_in_wg;
-    let act_token = group.y * params.act_stride;
-    let valid_row = row < params.rows;
-
-    // 4 lane 覆盖一个 34 字节 block 的 8 个 qs 字，每 lane 2 个字（8 个权重），
-    // 每次迭代 1 个 warp 处理 8 个 block，摊薄循环与地址计算的成本。
-    let blk_slot = lane >> 1u;
-    let u32_slot = (lane & 1u) * 4u;
-
-    let total_blocks = params.cols / 32u;
-    let num_pairs = (total_blocks + 1u) / 2u;
-    let row_pair_base = row * num_pairs;
-
-    var acc = 0.0;
-
-    for (var tile_start = 0u; tile_start < total_blocks; tile_start += TILE_BLOCKS) {
-        let tile_blocks = min(TILE_BLOCKS, total_blocks - tile_start);
-        let tile_words = tile_blocks * ACT_WORDS_PER_BLOCK;
-        let global_act_base = act_token + tile_start * ACT_WORDS_PER_BLOCK;
-
-        for (var i = lid; i < tile_words; i += 256u) {
-            x_smem[i] = input[global_act_base + i];
-        }
-        workgroupBarrier();
-
-        if (valid_row) {
-            for (var local_blk = blk_slot; local_blk < tile_blocks; local_blk += 16u) {
-                let global_blk = tile_start + local_blk;
-                let pair_idx = global_blk >> 1u;
-                let is_hi = global_blk & 1u;
-                let pair_base = (row_pair_base + pair_idx) * WORDS_PER_PAIR;
-
-                let scales = unpack2x16float(weight[pair_base]);
-                let d_w = select(scales.x, scales.y, is_hi != 0u);
-                let word_base = pair_base + 1u + is_hi * 8u + u32_slot;
-
-                let act_base = local_blk * ACT_WORDS_PER_BLOCK;
-                let d_x = bitcast<f32>(x_smem[act_base]);
-                let x_base = act_base + 1u + u32_slot;
-
-                let prod = dot4I8Packed(weight[word_base], x_smem[x_base])
-                         + dot4I8Packed(weight[word_base + 1u], x_smem[x_base + 1u])
-                         + dot4I8Packed(weight[word_base + 2u], x_smem[x_base + 2u])
-                         + dot4I8Packed(weight[word_base + 3u], x_smem[x_base + 3u]);
-                acc += f32(prod) * (d_w * d_x);
-            }
-        }
-        workgroupBarrier();
-    }
-
-    partial[lid] = acc;
-    workgroupBarrier();
-
-    for (var stride = 16u; stride > 0u; stride >>= 1u) {
-        if (lane < stride) {
-            partial[lid] += partial[lid + stride];
-        }
-        workgroupBarrier();
-    }
-
-    if (valid_row && lane == 0u) {
-        output[group.y * params.out_stride + params.row_offset + row] = bitcast<u32>(partial[lid]);
-    }
-}
-"#
-    .to_owned()
-}
-
-/// `dot4I8Packed` 需要 Vulkan 的 integer dot product 扩展。wgpu 30 既没有对应的
-/// feature flag，也查不到适配器能力，所以调用方只能「试着建 pipeline、失败就用
-/// 这个标量回退」。两者结构完全一致，只有点积函数不同。
-pub fn q8_0_scalar_shader() -> String {
-    format!(
-        "{}
-{}",
-        q8_0_dp4a_shader().replace("dot4I8Packed(", "dot4("),
-        r#"
-fn dot4(w: u32, x: u32) -> i32 {
-    var acc = 0;
-    for (var k = 0u; k < 4u; k++) {
-        let shift = k * 8u;
-        let wb = (w >> shift) & 0xffu;
-        let xb = (x >> shift) & 0xffu;
-        acc += select(i32(wb), i32(wb) - 256, wb >= 128u)
-             * select(i32(xb), i32(xb) - 256, xb >= 128u);
-    }
-    return acc;
-}
-"#
-    )
-}
-
-pub fn gemm_shader_source() -> String {
-    q8_0_gemm_shader()
-}
-
-pub fn gemm_wide_shader_source() -> String {
-    q8_0_gemm_wide_shader()
-}
-
-fn q8_0_gemm_shader() -> String {
-    r#"
-struct Params {
-    cols: u32,
-    rows: u32,
-    row_offset: u32,
-    block_bytes: u32,
-    act_stride: u32,
-    out_stride: u32,
-    tokens: u32,
-};
-
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> input: array<u32>;
-@group(0) @binding(2) var<storage, read> weight: array<u32>;
-@group(0) @binding(3) var<storage, read_write> output: array<u32>;
-@group(0) @binding(4) var<storage, read> tables: array<u32>;
-
-const GEMM_BM: u32 = 64u;
-const GEMM_BT: u32 = 32u;
-const WORDS_PER_PAIR: u32 = 17u;
-const ACT_WORDS_PER_BLOCK: u32 = 9u;
-
-// 128 threads = 16 row slots x 8 token slots；每线程算 4 行 x 4 token，
-// 一个 weight u32 被 4 个 token 复用。全部用标量，避免动态下标掉进 local memory。
-@compute @workgroup_size(16, 8, 1)
-fn linear_q8_gemm(
-    @builtin(workgroup_id) group: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let row_slot = lid / 8u;
-    let token_slot = lid % 8u;
-    let row0 = group.x * GEMM_BM + row_slot * 4u;
-    let token0 = group.y * GEMM_BT + token_slot * 4u;
-    if (row0 >= params.rows) { return; }
-
-    let last_token = params.tokens - 1u;
-    let total_blocks = params.cols / 32u;
-    let num_pairs = (total_blocks + 1u) / 2u;
-
-    let t0 = min(token0 + 0u, last_token);
-    let t1 = min(token0 + 1u, last_token);
-    let t2 = min(token0 + 2u, last_token);
-    let t3 = min(token0 + 3u, last_token);
-    let act0 = t0 * params.act_stride;
-    let act1 = t1 * params.act_stride;
-    let act2 = t2 * params.act_stride;
-    let act3 = t3 * params.act_stride;
-    let out0 = t0 * params.out_stride + params.row_offset + row0;
-    let out1 = t1 * params.out_stride + params.row_offset + row0;
-    let out2 = t2 * params.out_stride + params.row_offset + row0;
-    let out3 = t3 * params.out_stride + params.row_offset + row0;
-
-    let row1 = min(row0 + 1u, params.rows - 1u);
-    let row2 = min(row0 + 2u, params.rows - 1u);
-    let row3 = min(row0 + 3u, params.rows - 1u);
-    let row_ok1 = row0 + 1u < params.rows;
-    let row_ok2 = row0 + 2u < params.rows;
-    let row_ok3 = row0 + 3u < params.rows;
-
-    var acc0 = vec4<f32>(0.0);
-    var acc1 = vec4<f32>(0.0);
-    var acc2 = vec4<f32>(0.0);
-    var acc3 = vec4<f32>(0.0);
-
-    for (var block = 0u; block < total_blocks; block++) {
-        let pair = block / 2u;
-        let hi = block % 2u;
-        let p0 = (row0 * num_pairs + pair) * WORDS_PER_PAIR;
-        let p1 = (row1 * num_pairs + pair) * WORDS_PER_PAIR;
-        let p2 = (row2 * num_pairs + pair) * WORDS_PER_PAIR;
-        let p3 = (row3 * num_pairs + pair) * WORDS_PER_PAIR;
-        let s0 = unpack2x16float(weight[p0]);
-        let s1 = unpack2x16float(weight[p1]);
-        let s2 = unpack2x16float(weight[p2]);
-        let s3 = unpack2x16float(weight[p3]);
-        let dw0 = select(s0.x, s0.y, hi == 1u);
-        let dw1 = select(s1.x, s1.y, hi == 1u);
-        let dw2 = select(s2.x, s2.y, hi == 1u);
-        let dw3 = select(s3.x, s3.y, hi == 1u);
-        let w0 = p0 + 1u + hi * 8u;
-        let w1 = p1 + 1u + hi * 8u;
-        let w2 = p2 + 1u + hi * 8u;
-        let w3 = p3 + 1u + hi * 8u;
-        let ab = block * ACT_WORDS_PER_BLOCK;
-        let dx = vec4<f32>(
-            bitcast<f32>(input[act0 + ab]),
-            bitcast<f32>(input[act1 + ab]),
-            bitcast<f32>(input[act2 + ab]),
-            bitcast<f32>(input[act3 + ab]),
-        );
-
-        var i0 = vec4<i32>(0);
-        var i1 = vec4<i32>(0);
-        var i2 = vec4<i32>(0);
-        var i3 = vec4<i32>(0);
-        for (var slot = 0u; slot < 8u; slot++) {
-            let b0 = weight[w0 + slot];
-            let b1 = weight[w1 + slot];
-            let b2 = weight[w2 + slot];
-            let b3 = weight[w3 + slot];
-            let a0 = input[act0 + ab + 1u + slot];
-            let a1 = input[act1 + ab + 1u + slot];
-            let a2 = input[act2 + ab + 1u + slot];
-            let a3 = input[act3 + ab + 1u + slot];
-            i0 += vec4<i32>(dot4I8Packed(b0, a0), dot4I8Packed(b0, a1), dot4I8Packed(b0, a2), dot4I8Packed(b0, a3));
-            i1 += vec4<i32>(dot4I8Packed(b1, a0), dot4I8Packed(b1, a1), dot4I8Packed(b1, a2), dot4I8Packed(b1, a3));
-            i2 += vec4<i32>(dot4I8Packed(b2, a0), dot4I8Packed(b2, a1), dot4I8Packed(b2, a2), dot4I8Packed(b2, a3));
-            i3 += vec4<i32>(dot4I8Packed(b3, a0), dot4I8Packed(b3, a1), dot4I8Packed(b3, a2), dot4I8Packed(b3, a3));
-        }
-        acc0 += vec4<f32>(i0) * (dw0 * dx);
-        acc1 += vec4<f32>(i1) * (dw1 * dx);
-        acc2 += vec4<f32>(i2) * (dw2 * dx);
-        acc3 += vec4<f32>(i3) * (dw3 * dx);
-    }
-
-    output[out0] = bitcast<u32>(acc0.x);
-    output[out1] = bitcast<u32>(acc0.y);
-    output[out2] = bitcast<u32>(acc0.z);
-    output[out3] = bitcast<u32>(acc0.w);
-    if (row_ok1) {
-        output[out0 + 1u] = bitcast<u32>(acc1.x);
-        output[out1 + 1u] = bitcast<u32>(acc1.y);
-        output[out2 + 1u] = bitcast<u32>(acc1.z);
-        output[out3 + 1u] = bitcast<u32>(acc1.w);
-    }
-    if (row_ok2) {
-        output[out0 + 2u] = bitcast<u32>(acc2.x);
-        output[out1 + 2u] = bitcast<u32>(acc2.y);
-        output[out2 + 2u] = bitcast<u32>(acc2.z);
-        output[out3 + 2u] = bitcast<u32>(acc2.w);
-    }
-    if (row_ok3) {
-        output[out0 + 3u] = bitcast<u32>(acc3.x);
-        output[out1 + 3u] = bitcast<u32>(acc3.y);
-        output[out2 + 3u] = bitcast<u32>(acc3.z);
-        output[out3 + 3u] = bitcast<u32>(acc3.w);
-    }
-}
-"#
-    .to_owned()
-}
-
-// 宽变体：每线程 8 行 x 4 token，每 slot 12 次 load 换 32 次 dp4a（窄版是 8 换 16）。
-// BM=128，所以只适合行数够多的张量，否则 workgroup 数太少。
-fn q8_0_gemm_wide_shader() -> String {
-    r#"
-struct Params {
-    cols: u32,
-    rows: u32,
-    row_offset: u32,
-    block_bytes: u32,
-    act_stride: u32,
-    out_stride: u32,
-    tokens: u32,
-};
-
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> input: array<u32>;
-@group(0) @binding(2) var<storage, read> weight: array<u32>;
-@group(0) @binding(3) var<storage, read_write> output: array<u32>;
-@group(0) @binding(4) var<storage, read> tables: array<u32>;
-
-const WIDE_BM: u32 = 128u;
-const WIDE_BT: u32 = 32u;
-const WORDS_PER_PAIR: u32 = 17u;
-const ACT_WORDS_PER_BLOCK: u32 = 9u;
-
-@compute @workgroup_size(16, 8, 1)
-fn linear_q8_gemm_wide(
-    @builtin(workgroup_id) group: vec3<u32>,
-    @builtin(local_invocation_index) lid: u32,
-) {
-    let row_slot = lid / 8u;
-    let token_slot = lid % 8u;
-    let row0u = group.x * WIDE_BM + row_slot * 8;
-    let token0 = group.y * WIDE_BT + token_slot * 4u;
-    if (row0u >= params.rows) { return; }
-
-    let last_token = params.tokens - 1u;
-    let total_blocks = params.cols / 32u;
-    let num_pairs = (total_blocks + 1u) / 2u;
-    let t0u = min(token0 + 0u, last_token);
-    let t1u = min(token0 + 1u, last_token);
-    let t2u = min(token0 + 2u, last_token);
-    let t3u = min(token0 + 3u, last_token);
-    let act0 = t0u * params.act_stride;
-    let act1 = t1u * params.act_stride;
-    let act2 = t2u * params.act_stride;
-    let act3 = t3u * params.act_stride;
-    let out0u = t0u * params.out_stride + params.row_offset + row0u;
-    let out1u = t1u * params.out_stride + params.row_offset + row0u;
-    let out2u = t2u * params.out_stride + params.row_offset + row0u;
-    let out3u = t3u * params.out_stride + params.row_offset + row0u;
-    let out4u = t0u * params.out_stride + params.row_offset + row0u;
-    let out5u = t1u * params.out_stride + params.row_offset + row0u;
-    let out6u = t2u * params.out_stride + params.row_offset + row0u;
-    let out7u = t3u * params.out_stride + params.row_offset + row0u;
-    let row1u = min(row0u + 1u, params.rows - 1u);
-    let row2u = min(row0u + 2u, params.rows - 1u);
-    let row3u = min(row0u + 3u, params.rows - 1u);
-    let row4u = min(row0u + 4u, params.rows - 1u);
-    let row5u = min(row0u + 5u, params.rows - 1u);
-    let row6u = min(row0u + 6u, params.rows - 1u);
-    let row7u = min(row0u + 7u, params.rows - 1u);
-    let row_ok1u = row0u + 1u < params.rows;
-    let row_ok2u = row0u + 2u < params.rows;
-    let row_ok3u = row0u + 3u < params.rows;
-    let row_ok4u = row0u + 4u < params.rows;
-    let row_ok5u = row0u + 5u < params.rows;
-    let row_ok6u = row0u + 6u < params.rows;
-    let row_ok7u = row0u + 7u < params.rows;
-    var acc0u = vec4<f32>(0.0);
-    var acc1u = vec4<f32>(0.0);
-    var acc2u = vec4<f32>(0.0);
-    var acc3u = vec4<f32>(0.0);
-    var acc4u = vec4<f32>(0.0);
-    var acc5u = vec4<f32>(0.0);
-    var acc6u = vec4<f32>(0.0);
-    var acc7u = vec4<f32>(0.0);
-
-    for (var block = 0u; block < total_blocks; block++) {
-        let pair = block / 2u;
-        let hi = block % 2u;
-        let p0u = (row0u * num_pairs + pair) * WORDS_PER_PAIR;
-        let p1u = (row1u * num_pairs + pair) * WORDS_PER_PAIR;
-        let p2u = (row2u * num_pairs + pair) * WORDS_PER_PAIR;
-        let p3u = (row3u * num_pairs + pair) * WORDS_PER_PAIR;
-        let p4u = (row4u * num_pairs + pair) * WORDS_PER_PAIR;
-        let p5u = (row5u * num_pairs + pair) * WORDS_PER_PAIR;
-        let p6u = (row6u * num_pairs + pair) * WORDS_PER_PAIR;
-        let p7u = (row7u * num_pairs + pair) * WORDS_PER_PAIR;
-        let s0u = unpack2x16float(weight[p0u]);
-        let s1u = unpack2x16float(weight[p1u]);
-        let s2u = unpack2x16float(weight[p2u]);
-        let s3u = unpack2x16float(weight[p3u]);
-        let s4u = unpack2x16float(weight[p4u]);
-        let s5u = unpack2x16float(weight[p5u]);
-        let s6u = unpack2x16float(weight[p6u]);
-        let s7u = unpack2x16float(weight[p7u]);
-        let dw0u = select(s0u.x, s0u.y, hi == 1u);
-        let dw1u = select(s1u.x, s1u.y, hi == 1u);
-        let dw2u = select(s2u.x, s2u.y, hi == 1u);
-        let dw3u = select(s3u.x, s3u.y, hi == 1u);
-        let dw4u = select(s4u.x, s4u.y, hi == 1u);
-        let dw5u = select(s5u.x, s5u.y, hi == 1u);
-        let dw6u = select(s6u.x, s6u.y, hi == 1u);
-        let dw7u = select(s7u.x, s7u.y, hi == 1u);
-        let w0u = p0u + 1u + hi * 8u;
-        let w1u = p1u + 1u + hi * 8u;
-        let w2u = p2u + 1u + hi * 8u;
-        let w3u = p3u + 1u + hi * 8u;
-        let w4u = p4u + 1u + hi * 8u;
-        let w5u = p5u + 1u + hi * 8u;
-        let w6u = p6u + 1u + hi * 8u;
-        let w7u = p7u + 1u + hi * 8u;
-        let ab = block * ACT_WORDS_PER_BLOCK;
-        let dx = vec4<f32>(
-            bitcast<f32>(input[act0 + ab]),
-            bitcast<f32>(input[act1 + ab]),
-            bitcast<f32>(input[act2 + ab]),
-            bitcast<f32>(input[act3 + ab]),
-        );
-
-        var i0u = vec4<i32>(0);
-        var i1u = vec4<i32>(0);
-        var i2u = vec4<i32>(0);
-        var i3u = vec4<i32>(0);
-        var i4u = vec4<i32>(0);
-        var i5u = vec4<i32>(0);
-        var i6u = vec4<i32>(0);
-        var i7u = vec4<i32>(0);
-        for (var slot = 0u; slot < 8u; slot++) {
-            let b0u = weight[w0u + slot];
-            let b1u = weight[w1u + slot];
-            let b2u = weight[w2u + slot];
-            let b3u = weight[w3u + slot];
-            let b4u = weight[w4u + slot];
-            let b5u = weight[w5u + slot];
-            let b6u = weight[w6u + slot];
-            let b7u = weight[w7u + slot];
-            let a0u = input[act0 + ab + 1u + slot];
-            let a1u = input[act1 + ab + 1u + slot];
-            let a2u = input[act2 + ab + 1u + slot];
-            let a3u = input[act3 + ab + 1u + slot];
-            i0u += vec4<i32>(dot4I8Packed(b0u, a0u), dot4I8Packed(b0u, a1u), dot4I8Packed(b0u, a2u), dot4I8Packed(b0u, a3u));
-            i1u += vec4<i32>(dot4I8Packed(b1u, a0u), dot4I8Packed(b1u, a1u), dot4I8Packed(b1u, a2u), dot4I8Packed(b1u, a3u));
-            i2u += vec4<i32>(dot4I8Packed(b2u, a0u), dot4I8Packed(b2u, a1u), dot4I8Packed(b2u, a2u), dot4I8Packed(b2u, a3u));
-            i3u += vec4<i32>(dot4I8Packed(b3u, a0u), dot4I8Packed(b3u, a1u), dot4I8Packed(b3u, a2u), dot4I8Packed(b3u, a3u));
-            i4u += vec4<i32>(dot4I8Packed(b4u, a0u), dot4I8Packed(b4u, a1u), dot4I8Packed(b4u, a2u), dot4I8Packed(b4u, a3u));
-            i5u += vec4<i32>(dot4I8Packed(b5u, a0u), dot4I8Packed(b5u, a1u), dot4I8Packed(b5u, a2u), dot4I8Packed(b5u, a3u));
-            i6u += vec4<i32>(dot4I8Packed(b6u, a0u), dot4I8Packed(b6u, a1u), dot4I8Packed(b6u, a2u), dot4I8Packed(b6u, a3u));
-            i7u += vec4<i32>(dot4I8Packed(b7u, a0u), dot4I8Packed(b7u, a1u), dot4I8Packed(b7u, a2u), dot4I8Packed(b7u, a3u));
-        }
-        acc0u += vec4<f32>(i0u) * (dw0u * dx);
-        acc1u += vec4<f32>(i1u) * (dw1u * dx);
-        acc2u += vec4<f32>(i2u) * (dw2u * dx);
-        acc3u += vec4<f32>(i3u) * (dw3u * dx);
-        acc4u += vec4<f32>(i4u) * (dw4u * dx);
-        acc5u += vec4<f32>(i5u) * (dw5u * dx);
-        acc6u += vec4<f32>(i6u) * (dw6u * dx);
-        acc7u += vec4<f32>(i7u) * (dw7u * dx);
-    }
-
-    output[out0u] = bitcast<u32>(acc0u.x);
-    output[out1u] = bitcast<u32>(acc0u.y);
-    output[out2u] = bitcast<u32>(acc0u.z);
-    output[out3u] = bitcast<u32>(acc0u.w);
-    if (row_ok1u) {
-        output[out0u + 1u] = bitcast<u32>(acc1u.x);
-        output[out1u + 1u] = bitcast<u32>(acc1u.y);
-        output[out2u + 1u] = bitcast<u32>(acc1u.z);
-        output[out3u + 1u] = bitcast<u32>(acc1u.w);
-    }
-    if (row_ok2u) {
-        output[out0u + 2u] = bitcast<u32>(acc2u.x);
-        output[out1u + 2u] = bitcast<u32>(acc2u.y);
-        output[out2u + 2u] = bitcast<u32>(acc2u.z);
-        output[out3u + 2u] = bitcast<u32>(acc2u.w);
-    }
-    if (row_ok3u) {
-        output[out0u + 3u] = bitcast<u32>(acc3u.x);
-        output[out1u + 3u] = bitcast<u32>(acc3u.y);
-        output[out2u + 3u] = bitcast<u32>(acc3u.z);
-        output[out3u + 3u] = bitcast<u32>(acc3u.w);
-    }
-    if (row_ok4u) {
-        output[out0u + 4u] = bitcast<u32>(acc4u.x);
-        output[out1u + 4u] = bitcast<u32>(acc4u.y);
-        output[out2u + 4u] = bitcast<u32>(acc4u.z);
-        output[out3u + 4u] = bitcast<u32>(acc4u.w);
-    }
-    if (row_ok5u) {
-        output[out0u + 5u] = bitcast<u32>(acc5u.x);
-        output[out1u + 5u] = bitcast<u32>(acc5u.y);
-        output[out2u + 5u] = bitcast<u32>(acc5u.z);
-        output[out3u + 5u] = bitcast<u32>(acc5u.w);
-    }
-    if (row_ok6u) {
-        output[out0u + 6u] = bitcast<u32>(acc6u.x);
-        output[out1u + 6u] = bitcast<u32>(acc6u.y);
-        output[out2u + 6u] = bitcast<u32>(acc6u.z);
-        output[out3u + 6u] = bitcast<u32>(acc6u.w);
-    }
-    if (row_ok7u) {
-        output[out0u + 7u] = bitcast<u32>(acc7u.x);
-        output[out1u + 7u] = bitcast<u32>(acc7u.y);
-        output[out2u + 7u] = bitcast<u32>(acc7u.z);
-        output[out3u + 7u] = bitcast<u32>(acc7u.w);
-    }
-}
-"#
-    .to_owned()
 }

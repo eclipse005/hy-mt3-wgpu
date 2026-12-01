@@ -99,6 +99,8 @@ pub(super) struct WgpuCore {
     pub(super) ops_layout: BindGroupLayout,
     pub(super) ops_pipelines: HashMap<&'static str, ComputePipeline>,
     pub(super) tables: Buffer,
+    /// 非 Q8_0 的 linear 用不到 scales binding，绑一个 16 字节占位。
+    pub(super) dummy_u32: Buffer,
     pub(super) rope_table: Buffer,
     pub(super) scratch: Buffer,
     pub(super) scratch_rw: Buffer,
@@ -174,7 +176,7 @@ impl WgpuCore {
             eprintln!("wgpu uncaptured error: {error:?}")
         }));
 
-        let linear_layout = storage_layout(&device, "hy-mt3-linear-layout", 5, &[3]);
+        let linear_layout = storage_layout(&device, "hy-mt3-linear-layout", 6, &[3]);
         let linear_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("hy-mt3-linear-pipeline-layout"),
             bind_group_layouts: &[Some(&linear_layout)],
@@ -317,6 +319,8 @@ impl WgpuCore {
         for value in IQ3S_GRID {
             table_bytes.extend_from_slice(&value.to_le_bytes());
         }
+        let dummy_u32 = storage_buffer(&device, "hy-mt3-dummy", 16, BufferUsages::COPY_DST);
+        queue.write_buffer(&dummy_u32, 0, &[0u8; 16]);
         let tables = storage_buffer(
             &device,
             "hy-mt3-iq-tables",
@@ -398,6 +402,7 @@ impl WgpuCore {
             ops_layout,
             ops_pipelines,
             tables,
+            dummy_u32,
             rope_table,
             scratch,
             scratch_rw,

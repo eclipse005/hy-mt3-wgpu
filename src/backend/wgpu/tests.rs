@@ -463,12 +463,14 @@ fn q8_0_activation_matches_cpu() {
 
     let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, 1).unwrap());
     let cols = 2048usize;
-    let input: Vec<f32> = (0..cols)
-        .map(|i| ((i * 37 % 101) as f32 - 50.0) / 23.0)
-        .collect();
-    let input_buffer = f32_buffer(&core, &input);
+    let tokens = 2usize;
+    let mut flat = Vec::with_capacity(cols * tokens);
+    for t in 0..tokens {
+        flat.extend((0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0 + t as f32 * 7.0) / 23.0));
+    }
+    let input_buffer = f32_buffer(&core, &flat);
     let blocks = cols / 32;
-    let words = blocks * 9;
+    let words = blocks * 12 * tokens;
     let output_buffer = storage_buffer(
         &core.device,
         "q8-act-output",
@@ -506,44 +508,37 @@ fn q8_0_activation_matches_cpu() {
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(core.activation_pipelines.get(&QuantType::Q8_0).unwrap());
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(blocks as u32, 1, 1);
+        pass.dispatch_workgroups(blocks as u32, tokens as u32, 1);
     }
     core.queue.submit([encoder.finish()]);
     let gpu = read_u32(&core, &output_buffer, words);
 
-    let QuantActivation::Q8_0(cpu) = quantize_activation(&input, QuantType::Q8_0).unwrap() else {
-        panic!("expected Q8_0 activation");
-    };
-    let mut scale_mismatch = 0;
-    let mut max_scale_diff = 0.0f32;
-    let mut q_mismatch = 0;
-    let mut first = None;
-    for (block, cpu_block) in cpu.iter().enumerate() {
-        let d = f32::from_bits(gpu[block * 9]);
-        max_scale_diff = max_scale_diff.max((d - cpu_block.d).abs());
-        if d.to_bits() != cpu_block.d.to_bits() {
-            scale_mismatch += 1;
-        }
-        for lane in 0..32 {
-            let word = gpu[block * 9 + 1 + lane / 4];
-            let byte = ((word >> ((lane % 4) * 8)) & 0xff) as u8;
-            let q = byte as i8;
-            if q != cpu_block.qs[lane] {
-                q_mismatch += 1;
-                if first.is_none() {
-                    first = Some((block, lane, q, cpu_block.qs[lane]));
+    for (t, token_input) in flat.chunks_exact(cols).enumerate() {
+        let QuantActivation::Q8_0(cpu) = quantize_activation(token_input, QuantType::Q8_0).unwrap()
+        else {
+            panic!("expected Q8_0 activation");
+        };
+        let offset = t * blocks * 12;
+        let mut scale_mismatch = 0;
+        let mut q_mismatch = 0;
+        for (block, cpu_block) in cpu.iter().enumerate() {
+            let d = f32::from_bits(gpu[offset + block * 12]);
+            if d.to_bits() != cpu_block.d.to_bits() {
+                scale_mismatch += 1;
+            }
+            for lane in 0..32 {
+                let word = gpu[offset + block * 12 + 4 + lane / 4];
+                let q = (((word >> ((lane % 4) * 8)) & 0xff) as u8) as i8;
+                if q != cpu_block.qs[lane] {
+                    q_mismatch += 1;
                 }
             }
         }
+        assert_eq!(scale_mismatch, 0, "token {t} scale mismatch");
+        // SPIR-V 只要求除法精确到 2.5 ulp，1.0/d 与 Rust 可能差 1 ulp，
+        // 少数正好落在 .5 边界上的元素会因此偏 1 个 LSB。布局错位会造成成百上千个不一致。
+        assert!(q_mismatch <= 8, "token {t} q_mismatch={q_mismatch}");
     }
-    println!(
-        "blocks={blocks} scale_mismatch={scale_mismatch} max_scale_diff={max_scale_diff:e} q_mismatch={q_mismatch} first={first:?}"
-    );
-    assert_eq!(scale_mismatch, 0);
-    // SPIR-V 只要求除法精确到 2.5 ulp，1.0/d 与 Rust 可能差 1 ulp，
-    // 少数正好落在 .5 边界上的元素会因此偏 1 个 LSB。布局错位会造成成百上千个不一致，
-    // 所以这里只容忍个位数。
-    assert!(q_mismatch <= 8, "q_mismatch={q_mismatch}");
 }
 
 #[test]
@@ -811,8 +806,8 @@ fn q8_gemm_case(model: &HunyuanDense, name: &str, tensor: &crate::model::QuantTe
         }
     }
     println!(
-        "gemm {name} {}x{} worst={:.6} at token={} row={}",
-        rows, cols, worst.0, worst.1, worst.2
+        "gemm {name} {}x{} worst={:.6} at token={} row={} per_token={:?}",
+        rows, cols, worst.0, worst.1, worst.2, per_token
     );
     // token 0 的输入刻意含 .5 边界，量化噪声在 1e-3 级；token>=1 必须几乎逐位一致。
     assert!(
@@ -1095,8 +1090,8 @@ fn shader_tiles_match_rust() {
     assert_eq!(wgsl_const(&gemm, "GEMM_BM"), super::tiles::GEMM_ROWS);
     assert_eq!(wgsl_const(&gemm, "GEMM_BT"), super::tiles::GEMM_TOKENS);
     let wide = super::super::wgpu_shader::gemm_wide_shader_source();
-    assert_eq!(wgsl_const(&wide, "WIDE_BM"), super::tiles::GEMM_WIDE_ROWS);
-    assert_eq!(wgsl_const(&wide, "WIDE_BT"), super::tiles::GEMM_TOKENS);
+    assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
+    assert_eq!(wgsl_const(&wide, "GEMM_BT"), super::tiles::GEMM_TOKENS);
     assert_eq!(
         super::backend::CHUNK,
         super::tiles::GEMM_TOKENS as usize,
