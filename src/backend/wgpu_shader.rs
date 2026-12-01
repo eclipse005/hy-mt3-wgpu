@@ -219,8 +219,10 @@ fn linear_q8_dp4a(
     let row = group.x * ROWS_PER_WG + row_in_wg;
     let valid_row = row < params.rows;
 
-    let blk_slot = lane >> 3u;
-    let u32_slot = lane & 7u;
+    // 4 lane 覆盖一个 34 字节 block 的 8 个 qs 字，每 lane 2 个字（8 个权重），
+    // 每次迭代 1 个 warp 处理 8 个 block，摊薄循环与地址计算的成本。
+    let blk_slot = lane >> 1u;
+    let u32_slot = (lane & 1u) * 4u;
 
     let total_blocks = params.cols / 32u;
     let num_pairs = (total_blocks + 1u) / 2u;
@@ -239,21 +241,24 @@ fn linear_q8_dp4a(
         workgroupBarrier();
 
         if (valid_row) {
-            for (var local_blk = blk_slot; local_blk < tile_blocks; local_blk += 4u) {
+            for (var local_blk = blk_slot; local_blk < tile_blocks; local_blk += 16u) {
                 let global_blk = tile_start + local_blk;
                 let pair_idx = global_blk >> 1u;
                 let is_hi = global_blk & 1u;
-                let word_base = (row_pair_base + pair_idx) * WORDS_PER_PAIR;
+                let pair_base = (row_pair_base + pair_idx) * WORDS_PER_PAIR;
 
-                let scales = unpack2x16float(weight[word_base]);
+                let scales = unpack2x16float(weight[pair_base]);
                 let d_w = select(scales.x, scales.y, is_hi != 0u);
-                let w_u32 = weight[word_base + 1u + is_hi * 8u + u32_slot];
+                let word_base = pair_base + 1u + is_hi * 8u + u32_slot;
 
                 let act_base = local_blk * ACT_WORDS_PER_BLOCK;
                 let d_x = bitcast<f32>(x_smem[act_base]);
-                let x_u32 = x_smem[act_base + 1u + u32_slot];
+                let x_base = act_base + 1u + u32_slot;
 
-                let prod = dot4I8Packed(w_u32, x_u32);
+                let prod = dot4I8Packed(weight[word_base], x_smem[x_base])
+                         + dot4I8Packed(weight[word_base + 1u], x_smem[x_base + 1u])
+                         + dot4I8Packed(weight[word_base + 2u], x_smem[x_base + 2u])
+                         + dot4I8Packed(weight[word_base + 3u], x_smem[x_base + 3u]);
                 acc += f32(prod) * (d_w * d_x);
             }
         }
