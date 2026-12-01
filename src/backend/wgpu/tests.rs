@@ -1300,6 +1300,7 @@ fn shader_tiles_match_rust() {
     let wide = super::super::wgpu_shader::gemm_wide_shader_source();
     assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
     assert_eq!(wgsl_const(&wide, "GEMM_BT"), super::tiles::GEMM_TOKENS);
+
 }
 
 /// 覆盖 online softmax 的多 tile 路径（position > 64 会触发 rescale）。

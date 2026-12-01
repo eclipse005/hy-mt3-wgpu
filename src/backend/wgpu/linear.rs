@@ -9,8 +9,8 @@ use wgpu::{
 
 use super::device::{storage_buffer, WgpuCore};
 use super::tiles::{
-    DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT,
-    MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
+    DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MAX_SPLIT_K,
+    MIN_PAIRS_PER_SPLIT, MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
 };
 use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
@@ -438,7 +438,9 @@ impl WgpuLinear {
             && self.quant == QuantType::Q8_0
             && self.core.gemm_pipeline.is_some()
             && std::env::var_os("HY_NO_GEMM").is_none();
-        let allow_split_k = std::env::var_os("HY_NO_SPLITK").is_none();
+        // token 太少时切 K 会让 reduce 与缩短的复用吃掉并行度收益（实测 31 token 负收益）。
+        let allow_split_k =
+            tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
 
         for chunk in &self.chunks {
             let rows = chunk.rows as u32;
