@@ -892,6 +892,10 @@ fn shader_sources_validate() {
         ("linear_f32", super::super::wgpu_shader::shader_source(crate::gguf::QuantType::F32)),
         ("linear_q8", super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0)),
         ("gemm", super::super::wgpu_shader::gemm_shader_source()),
+        (
+            "gemm_wide",
+            super::super::wgpu_shader::gemm_wide_shader_source(),
+        ),
         ("linear_q8_scalar", super::super::wgpu_shader::q8_0_scalar_shader()),
         ("ops", super::super::wgpu_ops::shader_source()),
         (

@@ -38,7 +38,9 @@ fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> us
         .max(1)
         .min(by_dispatch)
 }
-use super::tiles::{DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MIN_WORKGROUPS};
+use super::tiles::{
+    DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MIN_WORKGROUPS,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -331,53 +333,60 @@ impl WgpuLinear {
         pass.set_pipeline(&self.activation_pipeline);
         pass.set_bind_group(0, &self.activation_bind_group, &[]);
         pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
-        if std::env::var_os("HY_DUMP_PARAMS").is_some() {
-            for chunk in &self.chunks {
-                let p = chunk.params_data;
-                eprintln!(
-                    "DUMP chunk_rows={} row_offset={} cols={} act_stride={} out_stride={} scales_stride={} tokens={}",
-                    chunk.rows, p.row_offset, p.cols, p.act_stride, p.out_stride, p.scales_stride, tokens
-                );
-            }
-        }
+
         let gemm = tokens > 1
             && self.quant == QuantType::Q8_0
             && self.core.gemm_pipeline.is_some()
             && std::env::var_os("HY_NO_GEMM").is_none();
         for chunk in &self.chunks {
+            let mut params = chunk.params_data;
+            params.tokens = tokens;
+            self.core
+                .queue
+                .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
             pass.set_bind_group(0, &chunk.bind_group, &[]);
-            // 大行块只有在仍然凑得出足够 workgroup 时才用；与具体 GPU 的 SM 数无关，
-            // 只看「并发单元够不够铺满一波」这个下界。
-            let wide = gemm
-                && (chunk.rows as u32).div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_TOKENS)
-                    >= MIN_WORKGROUPS;
-            if wide {
-                pass.set_pipeline(&self.core.gemm_wide_pipeline);
-                pass.dispatch_workgroups(
-                    (chunk.rows as u32).div_ceil(GEMM_WIDE_ROWS),
-                    tokens.div_ceil(GEMM_TOKENS),
-                    1,
-                );
+
+            // 三级选择：大行块 / 常规 / 小 token tile。
+            // 判据只看「这个 dispatch 还能铺出多少 workgroup」，与具体 GPU 的 SM 数无关：
+            // 行块越大，workgroup 越少，少到铺不满一波就退一级。
+            let rows = chunk.rows as u32;
+            let wide_groups = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_TOKENS);
+            let narrow_groups = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_TOKENS);
+            let picked = if gemm && self.core.gemm_wide_pipeline.is_some()
+                && wide_groups >= MIN_WORKGROUPS
+            {
+                Some((&self.core.gemm_wide_pipeline, GEMM_WIDE_ROWS, GEMM_TOKENS))
+            } else if gemm && narrow_groups >= MIN_WORKGROUPS {
+                Some((&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS))
             } else if gemm {
-                pass.set_pipeline(self.core.gemm_pipeline.as_ref().expect("gemm pipeline"));
-                pass.dispatch_workgroups(
-                    (chunk.rows as u32).div_ceil(GEMM_ROWS),
-                    tokens.div_ceil(GEMM_TOKENS),
-                    1,
-                );
+                Some((&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS))
             } else {
-                pass.set_pipeline(
-                    self.core
-                        .linear_pipelines
-                        .get(&chunk.quant)
-                        .expect("linear pipeline"),
-                );
-                let groups = if chunk.quant == QuantType::Q8_0 {
-                    (chunk.rows as u32).div_ceil(DECODE_ROWS_PER_WG)
-                } else {
-                    chunk.rows as u32
-                };
-                pass.dispatch_workgroups(groups, tokens, 1);
+                None
+            };
+
+            match picked {
+                Some((pipeline, row_tile, token_tile)) => {
+                    pass.set_pipeline(pipeline.as_ref().expect("gemm pipeline"));
+                    pass.dispatch_workgroups(
+                        rows.div_ceil(row_tile),
+                        tokens.div_ceil(token_tile),
+                        1,
+                    );
+                }
+                None => {
+                    pass.set_pipeline(
+                        self.core
+                            .linear_pipelines
+                            .get(&chunk.quant)
+                            .expect("linear pipeline"),
+                    );
+                    let groups = if chunk.quant == QuantType::Q8_0 {
+                        rows.div_ceil(DECODE_ROWS_PER_WG)
+                    } else {
+                        rows
+                    };
+                    pass.dispatch_workgroups(groups, tokens, 1);
+                }
             }
         }
     }

@@ -93,7 +93,7 @@ pub(super) struct WgpuCore {
     pub(super) linear_pipelines: HashMap<QuantType, ComputePipeline>,
     /// 只有 Q8_0 GEMM 需要 dp4a；设备不支持时为 None，所有 token 数都走标量 kernel。
     pub(super) gemm_pipeline: Option<ComputePipeline>,
-    pub(super) gemm_wide_pipeline: ComputePipeline,
+    pub(super) gemm_wide_pipeline: Option<ComputePipeline>,
     pub(super) activation_layout: BindGroupLayout,
     pub(super) activation_pipelines: HashMap<QuantType, ComputePipeline>,
     pub(super) ops_layout: BindGroupLayout,
@@ -234,22 +234,17 @@ impl WgpuCore {
         } else {
             None
         };
-
-        let gemm_wide_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("hy-mt3-gemm-wide-shader"),
-            source: ShaderSource::Wgsl(wgpu_shader::gemm_wide_shader_source().into()),
-        });
-        let gemm_wide_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-            label: Some("hy-mt3-gemm-wide-pipeline"),
-            layout: Some(&linear_pipeline_layout),
-            module: &gemm_wide_module,
-            entry_point: Some("linear_q8_gemm_wide"),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: false,
-                ..Default::default()
-            },
-            cache: None,
-        });
+        let gemm_wide_pipeline = if gemm_pipeline.is_some() {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-gemm-wide-pipeline",
+                &wgpu_shader::gemm_wide_shader_source(),
+                "linear_q8_gemm_wide",
+            )
+        } else {
+            None
+        };
 
         let activation_layout = storage_layout(&device, "hy-mt3-activation-layout", 3, &[2]);
         let activation_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {

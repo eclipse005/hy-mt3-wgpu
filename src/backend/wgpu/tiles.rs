@@ -9,7 +9,7 @@ pub(super) const DECODE_ROWS_PER_WG: u32 = 8;
 /// decode kernel：一行由多少 lane 分摊（shader 里是 `LANES_PER_ROW`）。
 pub(super) const DECODE_LANES_PER_ROW: u32 = 32;
 
-/// prefill GEMM：一个 workgroup 覆盖多少行 / 多少 token（shader 里是 `BM` / `BT`）。
+/// prefill GEMM：一个 workgroup 覆盖多少行 / 多少 token（shader 里是 `GEMM_BM` / `GEMM_BT`）。
 pub(super) const GEMM_ROWS: u32 = 64;
 pub(super) const GEMM_TOKENS: u32 = 32;
 
