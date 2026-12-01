@@ -13,9 +13,16 @@ pub(super) const DECODE_LANES_PER_ROW: u32 = 32;
 pub(super) const GEMM_ROWS: u32 = 64;
 pub(super) const GEMM_TOKENS: u32 = 32;
 
-/// 宽变体 GEMM 的行数（shader 里是 `WIDE_BM`）。
+/// 宽变体 GEMM 的行数（shader 里是 `GEMM_BM`）。
 pub(super) const GEMM_WIDE_ROWS: u32 = 128;
 
 /// 期望至少凑出这么多 workgroup 才值得用大行块，
 /// 否则大行块会把并发度压到低于一波（与具体 GPU 的 SM 数无关的保守下限）。
 pub(super) const MIN_WORKGROUPS: u32 = 64;
+
+/// Split-K 参数：当单次 GEMM 的 workgroup 数低于目标并发度时，按 K 维切分
+/// （最多 MAX_SPLIT_K 段，每段至少 MIN_PAIRS_PER_SPLIT 对块 = 1024 列），再用轻量
+/// vec4 reduce pass 合并，消除小行张量（down/o/qkv）的 wave tail。
+pub(super) const MAX_SPLIT_K: u32 = 4;
+pub(super) const TARGET_SPLIT_K_WGS: u32 = 192;
+pub(super) const MIN_PAIRS_PER_SPLIT: u32 = 16;

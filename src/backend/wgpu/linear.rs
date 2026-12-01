@@ -8,12 +8,14 @@ use wgpu::{
 };
 
 use super::device::{storage_buffer, WgpuCore};
+use super::tiles::{
+    DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT,
+    MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
+};
 use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
 use crate::model::{HunyuanDense, QuantTensor};
 
-/// 单个权重 buffer 的上限，取设备实际上限（现在会到 1 GiB），
-/// 这样 1.8B/7B 的每个张量都只占一个 buffer，不再有多余的 chunk dispatch。
 /// 单个权重 buffer 的字节上限，取设备实际上限（不再写死 64 MiB）。
 fn max_weight_chunk(core: &WgpuCore) -> usize {
     let limits = core.device.limits();
@@ -26,8 +28,6 @@ fn max_weight_chunk(core: &WgpuCore) -> usize {
 /// workgroup 上限约束（generic kernel 每个 workgroup 一行）。
 fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> usize {
     let groups = core.device.limits().max_compute_workgroups_per_dimension as usize;
-    // 单维 dispatch 上限决定了每个 buffer 能放多少行：
-    // generic kernel 一行一个 workgroup，Q8_0 的 decode kernel 一个 workgroup 八行。
     let rows_per_group = if quant == QuantType::Q8_0 {
         DECODE_ROWS_PER_WG as usize
     } else {
@@ -38,9 +38,6 @@ fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> us
         .max(1)
         .min(by_dispatch)
 }
-use super::tiles::{
-    DECODE_ROWS_PER_WG, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS, MIN_WORKGROUPS,
-};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -53,6 +50,19 @@ struct LinearParams {
     out_stride: u32,
     tokens: u32,
     scales_stride: u32,
+    split_k: u32,
+    split_plane: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ReduceParams {
+    total_vec4: u32,
+    split_k: u32,
+    split_plane_vec4: u32,
+    pad: u32,
 }
 
 #[repr(C)]
@@ -72,12 +82,19 @@ struct GpuChunk {
     weight: Buffer,
     weight_scale: Buffer,
     bind_group: BindGroup,
+    split_bind_group: Option<BindGroup>,
+}
+
+struct SplitKReduce {
+    params: Buffer,
+    bind_group: BindGroup,
 }
 
 pub(super) struct WgpuLinear {
     core: Arc<WgpuCore>,
     quant: QuantType,
     chunks: Vec<GpuChunk>,
+    split_reduce: Option<SplitKReduce>,
     activation_pipeline: ComputePipeline,
     activation_bind_group: BindGroup,
     activation_blocks: u32,
@@ -92,7 +109,6 @@ pub(super) struct WgpuLinear {
 /// ```
 ///
 /// 这样 kernel 用 `vec4<u32>` 一次 load 取回 16 个权重，而不是 4 次标量 load。
-/// 字数和 GGUF 原始 34 B/block 完全一致（scale 段补齐最多每行 +12 字节）。
 fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let blocks = cols / 32;
     let num_pairs = blocks.div_ceil(2);
@@ -181,6 +197,16 @@ impl WgpuLinear {
             row_bytes
         };
         let rows_per_chunk = max_rows_per_chunk(&core, quant, gpu_row_bytes).min(rows);
+        let single_chunk = rows_per_chunk >= rows;
+        let split_k_bytes = rows
+            .saturating_mul(tokens)
+            .saturating_mul(MAX_SPLIT_K as usize)
+            .saturating_mul(4);
+        let enable_split_k = quant == QuantType::Q8_0
+            && single_chunk
+            && rows.is_multiple_of(4)
+            && split_k_bytes <= core.split_k_scratch.size() as usize;
+
         let activation_len = wgpu_activation::activation_words(quant, cols);
         let activation = storage_buffer(
             &core.device,
@@ -268,6 +294,10 @@ impl WgpuLinear {
                 out_stride: rows as u32,
                 tokens: tokens as u32,
                 scales_stride: scales_stride as u32,
+                split_k: 1,
+                split_plane: 0,
+                pad0: 0,
+                pad1: 0,
             };
             let params = core.device.create_buffer(&BufferDescriptor {
                 label: Some("hy-mt3-linear-params"),
@@ -307,6 +337,40 @@ impl WgpuLinear {
                     },
                 ],
             });
+            let split_bind_group = if enable_split_k {
+                Some(core.device.create_bind_group(&BindGroupDescriptor {
+                    label: Some("hy-mt3-linear-splitk-bind-group"),
+                    layout: &core.linear_layout,
+                    entries: &[
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: params.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 1,
+                            resource: activation.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: weight.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: core.split_k_scratch.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 4,
+                            resource: core.tables.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 5,
+                            resource: weight_scale.as_entire_binding(),
+                        },
+                    ],
+                }))
+            } else {
+                None
+            };
             chunks.push(GpuChunk {
                 row_start,
                 rows: chunk_rows,
@@ -316,12 +380,48 @@ impl WgpuLinear {
                 weight,
                 weight_scale,
                 bind_group,
+                split_bind_group,
             });
         }
+
+        let split_reduce = if enable_split_k {
+            let reduce_params = core.device.create_buffer(&BufferDescriptor {
+                label: Some("hy-mt3-reduce-params"),
+                size: std::mem::size_of::<ReduceParams>() as u64,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = core.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("hy-mt3-reduce-bind-group"),
+                layout: &core.reduce_layout,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: reduce_params.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: core.split_k_scratch.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: output.as_entire_binding(),
+                    },
+                ],
+            });
+            Some(SplitKReduce {
+                params: reduce_params,
+                bind_group,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             core,
             quant,
             chunks,
+            split_reduce,
             activation_pipeline,
             activation_bind_group,
             activation_blocks,
@@ -338,42 +438,87 @@ impl WgpuLinear {
             && self.quant == QuantType::Q8_0
             && self.core.gemm_pipeline.is_some()
             && std::env::var_os("HY_NO_GEMM").is_none();
-        for chunk in &self.chunks {
-            let mut params = chunk.params_data;
-            params.tokens = tokens;
-            self.core
-                .queue
-                .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
-            pass.set_bind_group(0, &chunk.bind_group, &[]);
+        let allow_split_k = std::env::var_os("HY_NO_SPLITK").is_none();
 
-            // 三级选择：大行块 / 常规 / 小 token tile。
-            // 判据只看「这个 dispatch 还能铺出多少 workgroup」，与具体 GPU 的 SM 数无关：
-            // 行块越大，workgroup 越少，少到铺不满一波就退一级。
+        for chunk in &self.chunks {
             let rows = chunk.rows as u32;
-            let wide_groups = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_TOKENS);
-            let narrow_groups = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_TOKENS);
-            let picked = if gemm && self.core.gemm_wide_pipeline.is_some()
-                && wide_groups >= MIN_WORKGROUPS
-            {
-                Some((&self.core.gemm_wide_pipeline, GEMM_WIDE_ROWS, GEMM_TOKENS))
-            } else if gemm && narrow_groups >= MIN_WORKGROUPS {
-                Some((&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS))
-            } else if gemm {
-                Some((&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS))
+            let pairs = (chunk.params_data.cols / 32).div_ceil(2);
+            let max_sk = (pairs / MIN_PAIRS_PER_SPLIT).clamp(1, MAX_SPLIT_K);
+            let can_split = allow_split_k
+                && chunk.split_bind_group.is_some()
+                && self.split_reduce.is_some()
+                && max_sk > 1;
+            let use_wide = self.core.gemm_wide_pipeline.is_some();
+            let wide_base = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_TOKENS);
+            let narrow_base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_TOKENS);
+
+            let picked = if gemm {
+                if use_wide && wide_base >= TARGET_SPLIT_K_WGS {
+                    Some((&self.core.gemm_wide_pipeline, GEMM_WIDE_ROWS, GEMM_TOKENS, 1u32))
+                } else if use_wide && can_split && wide_base * max_sk >= MIN_WORKGROUPS {
+                    let sk = TARGET_SPLIT_K_WGS.div_ceil(wide_base).clamp(1, max_sk);
+                    Some((&self.core.gemm_wide_pipeline, GEMM_WIDE_ROWS, GEMM_TOKENS, sk))
+                } else if use_wide && wide_base >= MIN_WORKGROUPS {
+                    Some((&self.core.gemm_wide_pipeline, GEMM_WIDE_ROWS, GEMM_TOKENS, 1u32))
+                } else if can_split {
+                    let sk = TARGET_SPLIT_K_WGS.div_ceil(narrow_base).clamp(1, max_sk);
+                    Some((&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS, sk))
+                } else {
+                    Some((&self.core.gemm_pipeline, GEMM_ROWS, GEMM_TOKENS, 1u32))
+                }
             } else {
                 None
             };
 
+            let mut params = chunk.params_data;
+            params.tokens = tokens;
             match picked {
-                Some((pipeline, row_tile, token_tile)) => {
+                Some((pipeline, row_tile, token_tile, split_k)) => {
+                    let plane = if split_k > 1 { tokens * rows } else { 0 };
+                    params.split_k = split_k;
+                    params.split_plane = plane;
+                    self.core
+                        .queue
+                        .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
+                    if split_k > 1 {
+                        pass.set_bind_group(
+                            0,
+                            chunk.split_bind_group.as_ref().expect("split bind group"),
+                            &[],
+                        );
+                    } else {
+                        pass.set_bind_group(0, &chunk.bind_group, &[]);
+                    }
                     pass.set_pipeline(pipeline.as_ref().expect("gemm pipeline"));
                     pass.dispatch_workgroups(
                         tokens.div_ceil(token_tile),
                         rows.div_ceil(row_tile),
-                        1,
+                        split_k,
                     );
+                    if split_k > 1 {
+                        let reduce = self.split_reduce.as_ref().expect("split reduce");
+                        let total_vec4 = (tokens * rows) / 4;
+                        let rparams = ReduceParams {
+                            total_vec4,
+                            split_k,
+                            split_plane_vec4: total_vec4,
+                            pad: 0,
+                        };
+                        self.core
+                            .queue
+                            .write_buffer(&reduce.params, 0, bytemuck::bytes_of(&rparams));
+                        pass.set_pipeline(&self.core.reduce_pipeline);
+                        pass.set_bind_group(0, &reduce.bind_group, &[]);
+                        pass.dispatch_workgroups(total_vec4.div_ceil(256), 1, 1);
+                    }
                 }
                 None => {
+                    params.split_k = 1;
+                    params.split_plane = 0;
+                    self.core
+                        .queue
+                        .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
+                    pass.set_bind_group(0, &chunk.bind_group, &[]);
                     pass.set_pipeline(
                         self.core
                             .linear_pipelines

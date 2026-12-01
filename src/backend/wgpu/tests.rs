@@ -1222,3 +1222,82 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (total == 123456789.0) { out[0] = 1u; }
 }
 "#;
+
+#[test]
+fn shader_sources_validate() {
+    for (name, source) in [
+        (
+            "linear_f32",
+            super::super::wgpu_shader::shader_source(crate::gguf::QuantType::F32),
+        ),
+        (
+            "linear_q8",
+            super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0),
+        ),
+        ("gemm", super::super::wgpu_shader::gemm_shader_source()),
+        (
+            "gemm_wide",
+            super::super::wgpu_shader::gemm_wide_shader_source(),
+        ),
+        (
+            "reduce_splitk",
+            super::super::wgpu_shader::reduce_splitk_shader_source(),
+        ),
+        (
+            "linear_q8_scalar",
+            super::super::wgpu_shader::q8_0_scalar_shader(),
+        ),
+        ("ops", super::super::wgpu_ops::shader_source()),
+        (
+            "activation_q8",
+            super::super::wgpu_activation::shader_source(crate::gguf::QuantType::Q8_0),
+        ),
+        (
+            "activation_q4k",
+            super::super::wgpu_activation::shader_source(crate::gguf::QuantType::Q4_K),
+        ),
+    ] {
+        let module = match naga::front::wgsl::parse_str(&source) {
+            Ok(module) => module,
+            Err(error) => panic!("{name}: {}", error.emit_to_string(&source)),
+        };
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        if let Err(error) = validator.validate(&module) {
+            panic!("{name}: {error:?}");
+        }
+    }
+}
+
+#[test]
+fn shader_tiles_match_rust() {
+    fn wgsl_const(source: &str, name: &str) -> u32 {
+        let needle = format!("const {name}: u32 = ");
+        let start = source
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{name} not found in shader"));
+        let rest = &source[start + needle.len()..];
+        let end = rest.find('u').expect("u32 suffix");
+        rest[..end].parse().expect("const value")
+    }
+
+    let decode = super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0);
+    assert_eq!(
+        wgsl_const(&decode, "ROWS_PER_WG"),
+        super::tiles::DECODE_ROWS_PER_WG
+    );
+    assert_eq!(
+        wgsl_const(&decode, "LANES_PER_ROW"),
+        super::tiles::DECODE_LANES_PER_ROW
+    );
+
+    let gemm = super::super::wgpu_shader::gemm_shader_source();
+    assert_eq!(wgsl_const(&gemm, "GEMM_BM"), super::tiles::GEMM_ROWS);
+    assert_eq!(wgsl_const(&gemm, "GEMM_BT"), super::tiles::GEMM_TOKENS);
+
+    let wide = super::super::wgpu_shader::gemm_wide_shader_source();
+    assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
+    assert_eq!(wgsl_const(&wide, "GEMM_BT"), super::tiles::GEMM_TOKENS);
+}

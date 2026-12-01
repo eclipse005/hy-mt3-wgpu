@@ -14,6 +14,7 @@ use wgpu::{
 use super::super::wgpu_activation;
 use super::super::wgpu_ops;
 use super::super::wgpu_shader;
+use super::tiles::MAX_SPLIT_K;
 use crate::gguf::{QuantType, IQ2S_GRID, IQ3S_GRID};
 
 #[repr(C)]
@@ -94,6 +95,9 @@ pub(super) struct WgpuCore {
     /// 只有 Q8_0 GEMM 需要 dp4a；设备不支持时为 None，所有 token 数都走标量 kernel。
     pub(super) gemm_pipeline: Option<ComputePipeline>,
     pub(super) gemm_wide_pipeline: Option<ComputePipeline>,
+    pub(super) reduce_layout: BindGroupLayout,
+    pub(super) reduce_pipeline: ComputePipeline,
+    pub(super) split_k_scratch: Buffer,
     pub(super) activation_layout: BindGroupLayout,
     pub(super) activation_pipelines: HashMap<QuantType, ComputePipeline>,
     pub(super) ops_layout: BindGroupLayout,
@@ -143,9 +147,6 @@ impl WgpuCore {
             required_features |=
                 wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
         }
-        // Limits::default() 只是 WebGPU 保证下限（单 binding 128 MiB / 单 buffer 256 MiB /
-        // 每 WG 256 线程 / 16 KiB shared / 无 push constant）。按适配器实际上限申请，
-        // 否则量化权重必须切成 64 MiB 的小 buffer，而每个 linear 还要多出一次 dispatch。
         let adapter_limits = adapter.limits();
         let limits = wgpu::Limits {
             max_storage_buffer_binding_size: adapter_limits
@@ -160,8 +161,6 @@ impl WgpuCore {
             max_compute_workgroup_storage_size: adapter_limits
                 .max_compute_workgroup_storage_size
                 .min(48 * 1024),
-            // 大词表张量一次 dispatch 的行数可能超过 WebGPU 保证的 65535，
-            // 所以要按适配器实际能力申请；真要拿不到，下面的分块会兜住。
             max_compute_workgroups_per_dimension: adapter_limits
                 .max_compute_workgroups_per_dimension,
             ..wgpu::Limits::default()
@@ -183,7 +182,6 @@ impl WgpuCore {
             immediate_size: 0,
         });
         let mut linear_pipelines = HashMap::new();
-        // HY_NO_DP4A=1 强制走标量回退，用来验证不支持整数点积的设备上的路径。
         let mut dot_product = std::env::var_os("HY_NO_DP4A").is_none();
         for quant in [
             QuantType::F32,
@@ -207,7 +205,6 @@ impl WgpuCore {
                 None
             };
             if built.is_none() && quant == QuantType::Q8_0 {
-                // 这块设备编不了 dot4I8Packed：退回标量点积，禁用 GEMM。
                 dot_product = false;
                 built = try_pipeline(
                     &device,
@@ -245,6 +242,35 @@ impl WgpuCore {
         } else {
             None
         };
+
+        let reduce_layout = storage_layout(&device, "hy-mt3-reduce-layout", 3, &[2]);
+        let reduce_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("hy-mt3-reduce-pipeline-layout"),
+            bind_group_layouts: &[Some(&reduce_layout)],
+            immediate_size: 0,
+        });
+        let reduce_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hy-mt3-reduce-shader"),
+            source: ShaderSource::Wgsl(wgpu_shader::reduce_splitk_shader_source().into()),
+        });
+        let reduce_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("hy-mt3-reduce-pipeline"),
+            layout: Some(&reduce_pipeline_layout),
+            module: &reduce_module,
+            entry_point: Some("reduce_splitk"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            cache: None,
+        });
+        let max_split_rows = (head_count * head_dim * 3).max(4096);
+        let split_k_scratch = storage_buffer(
+            &device,
+            "hy-mt3-splitk-scratch",
+            (MAX_SPLIT_K as usize) * max_split_rows * chunk.max(1) * 4,
+            BufferUsages::COPY_DST,
+        );
 
         let activation_layout = storage_layout(&device, "hy-mt3-activation-layout", 3, &[2]);
         let activation_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -392,6 +418,9 @@ impl WgpuCore {
             linear_pipelines,
             gemm_pipeline,
             gemm_wide_pipeline,
+            reduce_layout,
+            reduce_pipeline,
+            split_k_scratch,
             activation_layout,
             activation_pipelines,
             ops_layout,
@@ -530,7 +559,7 @@ pub(super) fn storage_layout(
     })
 }
 
-/// 试着把一个 compute pipeline 真的建出来。设备/驱动不支持某个扩展时，wgpu 只在
+/// 尽力把一个 compute pipeline 真的建出来（失败返回 None 让调用方回退）。设备/驱动不支持某个扩展时，wgpu 只在
 /// 验证阶段报错，所以用 error scope 捕获，失败就返回 None 让调用方回退。
 fn try_pipeline(
     device: &Device,
