@@ -1387,11 +1387,7 @@ fn shader_tiles_match_rust() {
             "{name} decode LANES_PER_ROW"
         );
     }
-    for (name, gemm) in [
-        ("q4k", super::super::wgpu_shader::gemm_q4k_shader_source()),
-        ("iq2s", super::super::wgpu_shader::gemm_iq2s_shader_source()),
-        ("iq3s", super::super::wgpu_shader::gemm_iq3s_shader_source()),
-    ] {
+    for (name, gemm) in [("q4k", super::super::wgpu_shader::gemm_q4k_shader_source())] {
         assert_eq!(
             wgsl_const(&gemm, "GEMM_BM"),
             super::tiles::GEMM_ROWS,
@@ -1403,17 +1399,23 @@ fn shader_tiles_match_rust() {
             "{name} GEMM_BT"
         );
     }
-    let q6k = super::super::wgpu_shader::gemm_q6k_shader_source();
-    assert_eq!(
-        wgsl_const(&q6k, "GEMM_BM"),
-        super::tiles::GEMM_Q6K_ROWS,
-        "q6k GEMM_BM"
-    );
-    assert_eq!(
-        wgsl_const(&q6k, "GEMM_BT"),
-        super::tiles::GEMM_Q6K_TOKENS,
-        "q6k GEMM_BT"
-    );
+    // K 量化（Q6_K / IQ2_S / IQ3_S）共用 BM=64 x BT=64 的协同装填分块。
+    for (name, gemm) in [
+        ("q6k", super::super::wgpu_shader::gemm_q6k_shader_source()),
+        ("iq2s", super::super::wgpu_shader::gemm_iq2s_shader_source()),
+        ("iq3s", super::super::wgpu_shader::gemm_iq3s_shader_source()),
+    ] {
+        assert_eq!(
+            wgsl_const(&gemm, "GEMM_BM"),
+            super::tiles::GEMM_K_ROWS,
+            "{name} GEMM_BM"
+        );
+        assert_eq!(
+            wgsl_const(&gemm, "GEMM_BT"),
+            super::tiles::GEMM_K_TOKENS,
+            "{name} GEMM_BT"
+        );
+    }
 
     let wide = super::super::wgpu_shader::gemm_wide_shader_source();
     assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
@@ -1539,6 +1541,88 @@ fn k_quant_gemm_matches_cpu() {
         let output_buffer = storage_buffer(
             &core.device,
             "k-gemm-output",
+            rows * buffer_tokens * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let linear = WgpuLinear::new(
+            core.clone(),
+            &model,
+            tensor,
+            &input_buffer,
+            &output_buffer,
+            buffer_tokens,
+        )
+        .unwrap();
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            linear.record(&mut pass, tokens);
+        }
+        core.queue.submit([encoder.finish()]);
+        let actual = read_f32(&core, &output_buffer);
+        let check_tokens: Vec<usize> = if tokens <= 4 {
+            (0..tokens).collect()
+        } else {
+            vec![0, 1, tokens / 2, tokens - 1]
+        };
+        let mut worst = 0.0f32;
+        for &t in &check_tokens {
+            let token_input = &flat[t * cols..(t + 1) * cols];
+            let activation = quantize_activation(token_input, tensor.quant()).unwrap();
+            for row in 0..rows.min(256) {
+                let expected = dot_activated(
+                    tensor.quant(),
+                    model.tensor_row(tensor, row),
+                    token_input,
+                    &activation,
+                )
+                .unwrap();
+                worst = worst.max((actual[t * rows + row] - expected).abs());
+            }
+        }
+        println!(
+            "{name} ({}) {}x{} x{tokens}: max_diff={worst:e}",
+            tensor.quant(),
+            rows,
+            cols
+        );
+        assert!(worst <= 2e-3, "{name}: {worst}");
+    }
+}
+
+/// IQ2_S / IQ3_S 的多 token GEMM 对拍（协同装填 BM=64 x BT=64 kernel，
+/// 含 Split-K 与 64+6 尾 tile）。
+#[test]
+#[ignore = "requires a local GGUF and a wgpu adapter"]
+fn iq_gemm_matches_cpu() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-7B-IQ2.gguf").unwrap();
+    for (name, tensor, tokens) in [
+        ("ffn_gate_iq2s", &model.layers[0].gate, 2usize),
+        ("ffn_gate_iq2s_64", &model.layers[0].gate, 64usize),
+        // 70 = 64 + 6：检验 BT=64 尾 tile 的越界 store 守卫 + Split-K。
+        ("ffn_gate_iq2s_70", &model.layers[0].gate, 70usize),
+        ("ffn_down_iq3s", &model.layers[2].down, 2usize),
+        ("ffn_down_iq3s_64", &model.layers[2].down, 64usize),
+        ("ffn_down_iq3s_70", &model.layers[2].down, 70usize),
+    ] {
+        let expect_quant = if name.starts_with("ffn_gate") {
+            "IQ2_S"
+        } else {
+            "IQ3_S"
+        };
+        assert_eq!(format!("{}", tensor.quant()), expect_quant);
+        let buffer_tokens = tokens.max(32);
+        let rows = tensor.rows();
+        let cols = tensor.cols();
+        let mut flat = Vec::with_capacity(cols * buffer_tokens);
+        for t in 0..buffer_tokens {
+            flat.extend((0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0 + t as f32 * 7.0) / 23.0));
+        }
+        let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, buffer_tokens).unwrap());
+        let input_buffer = f32_buffer(&core, &flat);
+        let output_buffer = storage_buffer(
+            &core.device,
+            "iq-gemm-output",
             rows * buffer_tokens * 4,
             BufferUsages::COPY_SRC,
         );

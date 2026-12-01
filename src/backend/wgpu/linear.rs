@@ -9,8 +9,8 @@ use wgpu::{
 
 use super::device::{storage_buffer, WgpuCore};
 use super::tiles::{
-    DECODE_ROWS_PER_WG, GEMM_Q6K_ROWS, GEMM_Q6K_TOKENS, GEMM_ROWS, GEMM_TOKENS, GEMM_WIDE_ROWS,
-    MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
+    DECODE_ROWS_PER_WG, GEMM_K_ROWS, GEMM_K_TOKENS, GEMM_MIN_TOKENS, GEMM_ROWS, GEMM_TOKENS,
+    GEMM_WIDE_ROWS, MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
 };
 use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
@@ -604,15 +604,16 @@ impl LinearGroup {
             && self.quant == QuantType::Q4_K
             && self.core.gemm_q4k_pipeline.is_some()
             && !no_gemm;
-        let q6k_gemm = tokens > 1
+        let k_gemm_tokens = tokens >= GEMM_MIN_TOKENS;
+        let q6k_gemm = k_gemm_tokens
             && self.quant == QuantType::Q6_K
             && self.core.gemm_q6k_pipeline.is_some()
             && !no_gemm;
-        let iq2s_gemm = tokens > 1
+        let iq2s_gemm = k_gemm_tokens
             && self.quant == QuantType::IQ2_S
             && self.core.gemm_iq2s_pipeline.is_some()
             && !no_gemm;
-        let iq3s_gemm = tokens > 1
+        let iq3s_gemm = k_gemm_tokens
             && self.quant == QuantType::IQ3_S
             && self.core.gemm_iq3s_pipeline.is_some()
             && !no_gemm;
@@ -682,8 +683,8 @@ impl LinearGroup {
                     && chunk.split_bind_group.is_some()
                     && self.split_reduce.is_some()
                     && max_sk > 1;
-                let (row_tile, token_tile) = if q6k_gemm {
-                    (GEMM_Q6K_ROWS, GEMM_Q6K_TOKENS)
+                let (row_tile, token_tile) = if q6k_gemm || iq2s_gemm || iq3s_gemm {
+                    (GEMM_K_ROWS, GEMM_K_TOKENS)
                 } else {
                     (GEMM_ROWS, GEMM_TOKENS)
                 };
