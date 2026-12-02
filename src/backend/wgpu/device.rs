@@ -498,14 +498,17 @@ impl WgpuCore {
             activation_pipelines.insert(quant, pipeline);
         }
 
-        let ops_layout = storage_layout(&device, "hy-mt3-ops-layout", 7, &[4, 5]);
+        let ops_layout = storage_layout(&device, "hy-mt3-ops-layout", 8, &[4, 5, 7]);
         let ops_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("hy-mt3-ops-pipeline-layout"),
             bind_group_layouts: &[Some(&ops_layout)],
             immediate_size: 0,
         });
-        let ops_module =
-            create_shader_module(&device, "hy-mt3-ops-shader", &wgpu_ops::shader_source_for(subgroups));
+        let ops_module = create_shader_module(
+            &device,
+            "hy-mt3-ops-shader",
+            &wgpu_ops::shader_source_for(subgroups),
+        );
         let mut ops_pipelines = HashMap::new();
         for entry in [
             "rms_norm",
@@ -522,6 +525,8 @@ impl WgpuCore {
             "residual_norm_q8_0",
             "residual_norm_q8_k_q4k",
             "residual_norm_q8_k_nobsum",
+            "residual_norm_dual_q8_k_nobsum_q8_0",
+            "residual_norm_dual_q8_k_q4k_q8_0",
         ] {
             let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
                 label: Some("hy-mt3-ops-pipeline"),
@@ -711,6 +716,43 @@ impl WgpuCore {
         params_buffer: Buffer,
         resources: [BindingResource; 5],
     ) -> GpuOp {
+        self.op_bound_with_output2(entry, params_buffer, resources, &self.scratch_rw)
+    }
+
+    /// 双量化 residual kernel 的第三输出；其余 binding 与普通 ops 完全一致。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn op_dual(
+        &self,
+        entry: &'static str,
+        params: OpParams,
+        input0: &Buffer,
+        input1: &Buffer,
+        weight: &Buffer,
+        output0: &Buffer,
+        output1: &Buffer,
+        output2: &Buffer,
+    ) -> GpuOp {
+        self.op_bound_with_output2(
+            entry,
+            self.create_op_params(params),
+            [
+                input0.as_entire_binding(),
+                input1.as_entire_binding(),
+                weight.as_entire_binding(),
+                output0.as_entire_binding(),
+                output1.as_entire_binding(),
+            ],
+            output2,
+        )
+    }
+
+    fn op_bound_with_output2(
+        &self,
+        entry: &'static str,
+        params_buffer: Buffer,
+        resources: [BindingResource; 5],
+        output2: &Buffer,
+    ) -> GpuOp {
         let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
             label: Some("hy-mt3-op-bind-group"),
             layout: &self.ops_layout,
@@ -742,6 +784,10 @@ impl WgpuCore {
                 BindGroupEntry {
                     binding: 6,
                     resource: self.rope_table.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 7,
+                    resource: output2.as_entire_binding(),
                 },
             ],
         });

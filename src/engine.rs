@@ -214,7 +214,7 @@ impl InferenceEngine {
         self.kind = BackendKind::Cpu;
     }
 
-    fn generate_tokens(&mut self, prompt: &[u32]) -> Result<GenerationResult> {
+    pub fn generate_tokens(&mut self, prompt: &[u32]) -> Result<GenerationResult> {
         match self.generate_tokens_inner(prompt) {
             Err(error) if self.can_fallback(&error) => {
                 self.fallback();

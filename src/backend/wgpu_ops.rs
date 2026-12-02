@@ -55,6 +55,7 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> output0: array<u32>;
 @group(0) @binding(5) var<storage, read_write> output1: array<u32>;
 @group(0) @binding(6) var<storage, read> rope_table: array<u32>;
+@group(0) @binding(7) var<storage, read_write> output2: array<u32>;
 
 var<workgroup> q_smem: array<vec2<f32>, 64>;
 var<workgroup> shared_scores: array<f32, 64>;
@@ -1040,14 +1041,22 @@ fn attention_prefill(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_inv
 fn push_silu_quant_kernels(s: &mut String, subgroups: bool) {
     let params32 = if subgroups { subgroup_params() } else { "" };
     let params64 = params32;
-    // 两个变体共用的 silu/amax 前奏（q8_0：32 元素块）。
+    // 两个变体共用的 silu/amax 前奏（q8_0：256 线程 = 8 个 32 元素块）。
     let q8_0_prelude = r#"    let ffn = params.a;
-    let block = group.x;
+    let total_blocks = ffn / 32u;
+    let warp = lane / 32u;
+    let wl = lane % 32u;
+    let block = group.x * 8u + warp;
+    let valid = block < total_blocks;
     let token = group.y;
-    let in_base = token * 2u * ffn + block * 32u + lane;
-    let gate = f32_at(in_base);
-    let up = f32_at(in_base + ffn);
-    let value = gate / (1.0 + exp(-gate)) * up;
+    let in_base = token * 2u * ffn;
+    var value = 0.0;
+    if (valid) {
+        let elem = block * 32u + wl;
+        let gate = f32_at(in_base + elem);
+        let up = f32_at(in_base + ffn + elem);
+        value = gate / (1.0 + exp(-gate)) * up;
+    }
 "#;
     let q8_k_prelude = r#"    let ffn = params.a;
     let blocks = ffn / 256u;
@@ -1079,39 +1088,46 @@ fn push_silu_quant_kernels(s: &mut String, subgroups: bool) {
 //       output0 = activation_scratch。params: a = ffn。
 // 归约 / 打包逻辑与 wgpu_activation 的对应 kernel 逐位一致。
 
-// silu_mul_q8_0：WG=32。sg_size >= 32 时整个工作组就是一个 subgroup，
-// amax 全程寄存器、零屏障；sg_size == 16 时 2 个 subgroup 各写一个 slot +
-// 1 次屏障。打包用 XOR shuffle（1/2/3 < 16，任何 sg_size 都正确）。
-@compute @workgroup_size(32, 1, 1)
+// silu_mul_q8_0：WG=256（8 个 32 元素块）。每个 warp 独立归约；
+// sg_size >= 32 时 XOR 16 合并半个 subgroup 内的两个 16-lane 组，零屏障；
+// sg_size == 16 时双 subgroup 各写一个 slot + 1 次工作组统一屏障。
+// 打包用 XOR shuffle（1/2/3 < 16，任何 sg_size 都正确）。
+@compute @workgroup_size(256, 1, 1)
 fn silu_mul_q8_0(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32{params32}) {{
-    {q8_0_prelude}    var sg_amax = subgroupMax(abs(value));
-    if (sg_size < 32u) {{
-        if (sg_lane == 0u) {{
-            shared_amax_ops[lane / 16u] = sg_amax;
+    {q8_0_prelude}    var amax32 = abs(value);
+    amax32 = max(amax32, subgroupShuffleXor(amax32, 8u));
+    amax32 = max(amax32, subgroupShuffleXor(amax32, 4u));
+    amax32 = max(amax32, subgroupShuffleXor(amax32, 2u));
+    amax32 = max(amax32, subgroupShuffleXor(amax32, 1u));
+    if (sg_size >= 32u) {{
+        amax32 = max(amax32, subgroupShuffleXor(amax32, 16u));
+    }} else {{
+        if ((lane & 15u) == 0u) {{
+            shared_amax_ops[lane >> 4u] = amax32;
         }}
         workgroupBarrier();
-        sg_amax = max(shared_amax_ops[0], shared_amax_ops[1]);
+        amax32 = max(shared_amax_ops[warp * 2u], shared_amax_ops[warp * 2u + 1u]);
     }}
-    let d = sg_amax / 127.0;
+    let d = amax32 / 127.0;
     let id = select(0.0, 1.0 / d, d != 0.0);
     // Rust/llama.cpp 的 round 是 ties-away-from-zero，WGSL round 是 ties-to-even，必须手写。
     let scaled = value * id;
     let rounded = trunc(scaled + select(-0.5, 0.5, scaled >= 0.0));
     let q = clamp(i32(rounded), -127, 127);
-    let packed_base = token * (ffn / 32u) * 12u + block * 12u;
-    if (lane == 0u) {{
+    let packed_base = token * total_blocks * 12u + block * 12u;
+    if (valid && wl == 0u) {{
         // pack2x16float 在本驱动上不是 RTNE，与 Rust f16::from_f32 不一致，改用显式转换。
         output0[packed_base] = bitcast<u32>(half_to_f32(f32_to_f16_bits(d)));
     }}
     let q1 = subgroupShuffleXor(q, 1u);
     let q2 = subgroupShuffleXor(q, 2u);
     let q3 = subgroupShuffleXor(q, 3u);
-    if ((lane & 3u) == 0u) {{
+    if (valid && (wl & 3u) == 0u) {{
         let b0 = u32(q) & 0xffu;
         let b1 = u32(q1) & 0xffu;
         let b2 = u32(q2) & 0xffu;
         let b3 = u32(q3) & 0xffu;
-        output0[packed_base + 4u + (lane >> 2u)] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        output0[packed_base + 4u + (wl >> 2u)] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
     }}
 }}
 
@@ -1208,38 +1224,34 @@ fn silu_mul_q8_k_nobsum(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_
 //       output0 = activation_scratch。params: a = ffn。
 // 归约 / 打包逻辑与 wgpu_activation 的对应 kernel 逐位一致。
 
-@compute @workgroup_size(32, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn silu_mul_q8_0(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {{
-    {q8_0_prelude}    shared_amax_ops[lane] = abs(value);
+    {q8_0_prelude}    let w_base = warp * 32u;
+    shared_amax_ops[lane] = abs(value);
     workgroupBarrier();
     for (var stride = 16u; stride > 0u; stride >>= 1u) {{
-        if (lane < stride) {{
-            shared_amax_ops[lane] = max(shared_amax_ops[lane], shared_amax_ops[lane + stride]);
+        if (wl < stride) {{
+            shared_amax_ops[w_base + wl] = max(shared_amax_ops[w_base + wl], shared_amax_ops[w_base + wl + stride]);
         }}
         workgroupBarrier();
     }}
-    if (lane == 0u) {{
-        let d = shared_amax_ops[0] / 127.0;
-        shared_id_ops = select(0.0, 1.0 / d, d != 0.0);
-        // pack2x16float 在本驱动上不是 RTNE，与 Rust f16::from_f32 不一致，改用显式转换。
-        shared_d_ops = half_to_f32(f32_to_f16_bits(d));
-    }}
-    workgroupBarrier();
-    let scaled = value * shared_id_ops;
+    let d = shared_amax_ops[w_base] / 127.0;
+    let id = select(0.0, 1.0 / d, d != 0.0);
+    let scaled = value * id;
     let rounded = trunc(scaled + select(-0.5, 0.5, scaled >= 0.0));
     shared_q_ops[lane] = clamp(i32(rounded), -127, 127);
     workgroupBarrier();
-    let packed_base = token * (ffn / 32u) * 12u + block * 12u;
-    if (lane == 0u) {{
-        output0[packed_base] = bitcast<u32>(shared_d_ops);
+    let packed_base = token * total_blocks * 12u + block * 12u;
+    if (valid && wl == 0u) {{
+        output0[packed_base] = bitcast<u32>(half_to_f32(f32_to_f16_bits(d)));
     }}
-    if (lane < 8u) {{
-        let idx = lane * 4u;
+    if (valid && wl < 8u) {{
+        let idx = w_base + wl * 4u;
         let b0 = u32(shared_q_ops[idx + 0u]) & 0xffu;
         let b1 = u32(shared_q_ops[idx + 1u]) & 0xffu;
         let b2 = u32(shared_q_ops[idx + 2u]) & 0xffu;
         let b3 = u32(shared_q_ops[idx + 3u]) & 0xffu;
-        output0[packed_base + 4u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        output0[packed_base + 4u + wl] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
     }}
 }}
 
@@ -1666,5 +1678,232 @@ fn residual_norm_q8_k_nobsum(@builtin(workgroup_id) group: vec3<u32>, @builtin(l
 }}
 "#,
         ));
+    }
+    push_dual_residual_quant_kernels(
+        s,
+        subgroups,
+        pass1,
+        if subgroups { sum_sub } else { sum_smem },
+    );
+}
+
+/// 一次 residual_norm 同时写 Q8_K 与 Q8_0 激活。Q8_0 按 32-lane warp 处理，
+/// Q8_K 按 256-lane super-block 处理；两者复用同一个 `value`，subgroup 变体的
+/// Q8_0 smem slot 位于 32..64，和 Q8_K 的 0..32 ping-pong 区完全分离。
+fn push_dual_residual_quant_kernels(s: &mut String, subgroups: bool, pass1: &str, sum: &str) {
+    let params = if subgroups { subgroup_params() } else { "" };
+    for (entry, with_bsum) in [
+        ("residual_norm_dual_q8_k_q4k_q8_0", true),
+        ("residual_norm_dual_q8_k_nobsum_q8_0", false),
+    ] {
+        s.push_str("// 绑定：input0=hidden_in，input1=projected，weight=norm_weight，\n");
+        s.push_str("//       output0=hidden_out，output1=Q8_K scratch，output2=Q8_0 scratch。\n");
+        s.push_str("@compute @workgroup_size(256, 1, 1)\nfn ");
+        s.push_str(entry);
+        s.push_str(
+            "(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32",
+        );
+        s.push_str(params);
+        s.push_str(") {\n");
+        s.push_str(pass1);
+        s.push_str(sum);
+        if subgroups {
+            s.push_str(
+                r#"    let q8k_blocks = dim / 256u;
+    let q8_0_blocks = dim / 32u;
+    for (var blk = 0u; blk < q8k_blocks; blk++) {
+        let idx = blk * 256u + lane;
+        let value = norm_buf[idx] * inv * f32_weight(idx);
+        {
+            let warp = lane / 32u;
+            let wl = lane % 32u;
+            let block = blk * 8u + warp;
+            var amax32 = abs(value);
+            amax32 = max(amax32, subgroupShuffleXor(amax32, 8u));
+            amax32 = max(amax32, subgroupShuffleXor(amax32, 4u));
+            amax32 = max(amax32, subgroupShuffleXor(amax32, 2u));
+            amax32 = max(amax32, subgroupShuffleXor(amax32, 1u));
+            if (sg_size >= 32u) {
+                amax32 = max(amax32, subgroupShuffleXor(amax32, 16u));
+            } else {
+                let q8_slot_base = 32u + (blk & 1u) * 16u;
+                if ((lane & 15u) == 0u) {
+                    shared_amax_ops[q8_slot_base + (lane >> 4u)] = amax32;
+                }
+                workgroupBarrier();
+                amax32 = max(shared_amax_ops[q8_slot_base + warp * 2u], shared_amax_ops[q8_slot_base + warp * 2u + 1u]);
+            }
+            let d_raw = amax32 / 127.0;
+            let id0 = select(0.0, 1.0 / d_raw, d_raw != 0.0);
+            let scaled = value * id0;
+            let rounded = trunc(scaled + select(-0.5, 0.5, scaled >= 0.0));
+            let q0 = clamp(i32(rounded), -127, 127);
+            let packed_base = token * q8_0_blocks * 12u + block * 12u;
+            if (wl == 0u) {
+                output2[packed_base] = bitcast<u32>(half_to_f32(f32_to_f16_bits(d_raw)));
+            }
+            let q1_0 = subgroupShuffleXor(q0, 1u);
+            let q2_0 = subgroupShuffleXor(q0, 2u);
+            let q3_0 = subgroupShuffleXor(q0, 3u);
+            if ((wl & 3u) == 0u) {
+                let b0 = u32(q0) & 0xffu;
+                let b1 = u32(q1_0) & 0xffu;
+                let b2 = u32(q2_0) & 0xffu;
+                let b3 = u32(q3_0) & 0xffu;
+                output2[packed_base + 4u + (wl >> 2u)] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            }
+        }
+
+        let slot_base = (blk & 1u) * 16u;
+        let amax = abs(value);
+        let sg_amax = subgroupMax(amax);
+        let sg_max_v = subgroupMax(select(-3.402823466e38, value, amax == sg_amax));
+        if (sg_lane == 0u) {
+            shared_amax_ops[slot_base + lane / sg_size] = sg_amax;
+            shared_max_ops[slot_base + lane / sg_size] = sg_max_v;
+        }
+        workgroupBarrier();
+        var amax0 = shared_amax_ops[slot_base];
+        var max0 = shared_max_ops[slot_base];
+        for (var k = 1u; k < num_sgs; k++) {
+            let a = shared_amax_ops[slot_base + k];
+            if (a > amax0) {
+                amax0 = a;
+                max0 = shared_max_ops[slot_base + k];
+            }
+        }
+        let id = select(0.0, -127.0 / max0, amax0 != 0.0);
+        let d = select(0.0, 1.0 / id, amax0 != 0.0);
+        let q = clamp(nearest_int(value * id), -128, 127);
+        let packed_base = (token * q8k_blocks + blk) * 76u;
+        if (lane == 0u) {
+            output1[packed_base] = bitcast<u32>(d);
+        }
+        let q1 = subgroupShuffleXor(q, 1u);
+        let q2 = subgroupShuffleXor(q, 2u);
+        let q3 = subgroupShuffleXor(q, 3u);
+        if ((lane & 3u) == 0u) {
+            let b0 = u32(q) & 0xffu;
+            let b1 = u32(q1) & 0xffu;
+            let b2 = u32(q2) & 0xffu;
+            let b3 = u32(q3) & 0xffu;
+            output1[packed_base + 12u + (lane >> 2u)] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+"#,
+            );
+            if with_bsum {
+                s.push_str(
+                    r#"        var s16 = q;
+        s16 += subgroupShuffleXor(s16, 8u);
+        s16 += subgroupShuffleXor(s16, 4u);
+        s16 += subgroupShuffleXor(s16, 2u);
+        s16 += subgroupShuffleXor(s16, 1u);
+        if (sg_size >= 32u) {
+            let s32 = s16 + subgroupShuffleXor(s16, 16u);
+            if ((lane & 31u) == 0u) {
+                output1[packed_base + 4u + (lane >> 5u)] = bitcast<u32>(s32);
+            }
+        } else {
+            if ((lane & 15u) == 0u) {
+                shared_q_ops[slot_base + (lane >> 4u)] = s16;
+            }
+            workgroupBarrier();
+            if (lane < 8u) {
+                output1[packed_base + 4u + lane] = bitcast<u32>(shared_q_ops[slot_base + lane * 2u] + shared_q_ops[slot_base + lane * 2u + 1u]);
+            }
+        }
+"#,
+                );
+            }
+            s.push_str("    }\n}\n");
+        } else {
+            s.push_str(
+                r#"    let q8k_blocks = dim / 256u;
+    let q8_0_blocks = dim / 32u;
+    for (var blk = 0u; blk < q8k_blocks; blk++) {
+        let idx = blk * 256u + lane;
+        let value = norm_buf[idx] * inv * f32_weight(idx);
+        {
+            let warp = lane / 32u;
+            let wl = lane % 32u;
+            let w_base = warp * 32u;
+            let block = blk * 8u + warp;
+            shared_amax_ops[lane] = abs(value);
+            workgroupBarrier();
+            for (var stride = 16u; stride > 0u; stride >>= 1u) {
+                if (wl < stride) {
+                    shared_amax_ops[w_base + wl] = max(shared_amax_ops[w_base + wl], shared_amax_ops[w_base + wl + stride]);
+                }
+                workgroupBarrier();
+            }
+            let d_raw = shared_amax_ops[w_base] / 127.0;
+            let id0 = select(0.0, 1.0 / d_raw, d_raw != 0.0);
+            let scaled = value * id0;
+            let rounded = trunc(scaled + select(-0.5, 0.5, scaled >= 0.0));
+            shared_q_ops[lane] = clamp(i32(rounded), -127, 127);
+            workgroupBarrier();
+            let packed_base = token * q8_0_blocks * 12u + block * 12u;
+            if (wl == 0u) {
+                output2[packed_base] = bitcast<u32>(half_to_f32(f32_to_f16_bits(d_raw)));
+            }
+            if (wl < 8u) {
+                let at = w_base + wl * 4u;
+                let b0 = u32(shared_q_ops[at + 0u]) & 0xffu;
+                let b1 = u32(shared_q_ops[at + 1u]) & 0xffu;
+                let b2 = u32(shared_q_ops[at + 2u]) & 0xffu;
+                let b3 = u32(shared_q_ops[at + 3u]) & 0xffu;
+                output2[packed_base + 4u + wl] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+            }
+            workgroupBarrier();
+        }
+
+        shared_amax_ops[lane] = abs(value);
+        shared_max_ops[lane] = value;
+        workgroupBarrier();
+        for (var stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lane < stride && shared_amax_ops[lane + stride] > shared_amax_ops[lane]) {
+                shared_amax_ops[lane] = shared_amax_ops[lane + stride];
+                shared_max_ops[lane] = shared_max_ops[lane + stride];
+            }
+            workgroupBarrier();
+        }
+        let amax0 = shared_amax_ops[0];
+        let max0 = shared_max_ops[0];
+        let id = select(0.0, -127.0 / max0, amax0 != 0.0);
+        let d = select(0.0, 1.0 / id, amax0 != 0.0);
+        shared_q_ops[lane] = clamp(nearest_int(value * id), -128, 127);
+        workgroupBarrier();
+        let packed_base = (token * q8k_blocks + blk) * 76u;
+        if (lane == 0u) {
+            output1[packed_base] = bitcast<u32>(d);
+        }
+        if (lane < 64u) {
+            let b0 = u32(shared_q_ops[lane * 4u + 0u]) & 0xffu;
+            let b1 = u32(shared_q_ops[lane * 4u + 1u]) & 0xffu;
+            let b2 = u32(shared_q_ops[lane * 4u + 2u]) & 0xffu;
+            let b3 = u32(shared_q_ops[lane * 4u + 3u]) & 0xffu;
+            output1[packed_base + 12u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+"#,
+            );
+            if with_bsum {
+                s.push_str(
+                    r#"        if (lane < 8u) {
+            var sum = 0;
+            for (var k = 0u; k < 32u; k++) {
+                sum += shared_q_ops[lane * 32u + k];
+            }
+            output1[packed_base + 4u + lane] = bitcast<u32>(sum);
+        }
+"#,
+                );
+            }
+            s.push_str(
+                r#"        workgroupBarrier();
+    }
+}
+"#,
+            );
+        }
     }
 }

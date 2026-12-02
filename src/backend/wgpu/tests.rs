@@ -2272,7 +2272,8 @@ fn k_quant_repack_round_trip() {
     let row_bytes = sbs * 210;
     let raw_all = model.tensor_data(q6);
     for rows in [1usize, 19] {
-        let (qs_bytes, sc_bytes) = super::linear::repack_q6_k(&raw_all[..row_bytes * rows], rows, cols);
+        let (qs_bytes, sc_bytes) =
+            super::linear::repack_q6_k(&raw_all[..row_bytes * rows], rows, cols);
         let qs: &[u32] = bytemuck::cast_slice(&qs_bytes);
         let sc: &[u32] = bytemuck::cast_slice(&sc_bytes);
         let row_groups = rows.div_ceil(16);
@@ -2296,7 +2297,11 @@ fn k_quant_repack_round_trip() {
                     let local = within % 32;
                     let quadrant = within / 32;
                     let ql_idx = half * 64
-                        + if (quadrant & 1) != 0 { local + 32 } else { local };
+                        + if (quadrant & 1) != 0 {
+                            local + 32
+                        } else {
+                            local
+                        };
                     let qh_idx = 128 + half * 32 + local;
                     let ql = block[ql_idx];
                     let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
@@ -2315,12 +2320,11 @@ fn k_quant_repack_round_trip() {
                             let qh_word = q_group[sb * 768 + qh_at + j / 4];
                             let qh_byte = ((qh_word >> ((j % 4) * 8)) & 0xff) as u8;
                             // w_lo = vals[base + 16*half + j]，w_hi = vals[base + 32 + 16*half + j]
-                            let got_lo = (ql_byte & 0x0f)
-                                | (((qh_byte >> (half * 2)) & 3) << 4);
-                            let got_hi = (ql_byte >> 4)
-                                | (((qh_byte >> (4 + half * 2)) & 3) << 4);
+                            let got_lo = (ql_byte & 0x0f) | (((qh_byte >> (half * 2)) & 3) << 4);
+                            let got_hi = (ql_byte >> 4) | (((qh_byte >> (4 + half * 2)) & 3) << 4);
                             worst = worst.max(
-                                i32::from(got_lo ^ vals[q * 64 + half * 16 + j]).count_ones() as i32,
+                                i32::from(got_lo ^ vals[q * 64 + half * 16 + j]).count_ones()
+                                    as i32,
                             );
                             worst = worst.max(
                                 i32::from(got_hi ^ vals[q * 64 + 32 + half * 16 + j]).count_ones()
@@ -2346,7 +2350,10 @@ fn k_quant_repack_round_trip() {
             }
         }
         println!("q6k repack round trip (rows={rows}): 权重最大位差={worst}, sb={sbs}");
-        assert_eq!(worst, 0, "rows={rows}: 重排后的权重语义必须与 GGUF 完全一致");
+        assert_eq!(
+            worst, 0,
+            "rows={rows}: 重排后的权重语义必须与 GGUF 完全一致"
+        );
     }
 
     // ---- Q4_K：[rg16][sb][q] 布局（qs 8 u32 + 预解包 (sc,m) / quarter）----
@@ -2430,7 +2437,10 @@ fn iq_repack_round_trip() {
     for rows in [1usize, 19] {
         let (qs_bytes, sc_bytes) =
             super::linear::repack_iq3_s(&raw_all[..row_bytes * rows], rows, cols);
-        assert!(sc_bytes.is_empty(), "IQ3_S 必须是自包含单 buffer（scale 内联）");
+        assert!(
+            sc_bytes.is_empty(),
+            "IQ3_S 必须是自包含单 buffer（scale 内联）"
+        );
         let qs: &[u32] = bytemuck::cast_slice(&qs_bytes);
         let row_groups = rows.div_ceil(16);
         assert_eq!(qs.len(), row_groups * sbs * 4 * 128, "qs 长度 rows={rows}");
@@ -2490,7 +2500,10 @@ fn iq_repack_round_trip() {
             }
         }
         println!("iq3s repack round trip (rows={rows}): 权重最大位差={worst}, sb={sbs}");
-        assert_eq!(worst, 0, "rows={rows}: 重排后的权重语义必须与 GGUF 完全一致");
+        assert_eq!(
+            worst, 0,
+            "rows={rows}: 重排后的权重语义必须与 GGUF 完全一致"
+        );
     }
 
     // ---- IQ2_S：零膨胀 [rg16][sb][q][r_in_16] weight + [rg16][sb] 80 词 scale ----
@@ -2534,8 +2547,7 @@ fn iq_repack_round_trip() {
                         .into_iter()
                         .enumerate()
                     {
-                        let expect =
-                            u32::from_le_bytes(block[from..from + 4].try_into().unwrap());
+                        let expect = u32::from_le_bytes(block[from..from + 4].try_into().unwrap());
                         worst = worst.max((q_group[at + i] ^ expect).count_ones() as i32);
                     }
                     // qhsc：bits 0..7 = qh[g0]，8..15 = qh[g1]，16..23 = scales[g0]，
@@ -2574,7 +2586,10 @@ fn iq_repack_round_trip() {
             }
         }
         println!("iq2s repack round trip (rows={rows}): 权重最大位差={worst}, sb={sbs}");
-        assert_eq!(worst, 0, "rows={rows}: 重排后的权重语义必须与 GGUF 完全一致");
+        assert_eq!(
+            worst, 0,
+            "rows={rows}: 重排后的权重语义必须与 GGUF 完全一致"
+        );
     }
 }
 
@@ -2987,9 +3002,7 @@ fn fused_ops_match_unfused() {
         let half = dim / 2;
         let mut qkv = Vec::with_capacity(tokens * qkv_stride);
         for t in 0..tokens {
-            qkv.extend(
-                (0..qkv_stride).map(|i| (((i * 13 % 61) as f32 - 30.0) + t as f32) / 17.0),
-            );
+            qkv.extend((0..qkv_stride).map(|i| (((i * 13 % 61) as f32 - 30.0) + t as f32) / 17.0));
         }
         let k_norm: Vec<f32> = (0..dim).map(|i| 0.9 + i as f32 * 0.003).collect();
         let qkv_buffer = f32_buffer(&core, &qkv);
@@ -3068,8 +3081,7 @@ fn fused_ops_match_unfused() {
                     let v1 = half::f16::from_f32(qkv[v_base + lane * 2 + 1]);
                     let at = head * stride_words + position * half + lane;
                     expected[at] = k0.to_bits() as u32 | ((k1.to_bits() as u32) << 16);
-                    expected[region + at] =
-                        v0.to_bits() as u32 | ((v1.to_bits() as u32) << 16);
+                    expected[region + at] = v0.to_bits() as u32 | ((v1.to_bits() as u32) << 16);
                 }
             }
         }
@@ -3094,7 +3106,9 @@ fn fused_ops_match_unfused() {
     }
 
     // ---- 2) silu_mul + 量化 融合 vs 未融合 ----
-    let ffn = 2048usize;
+    // 2080 = 65 个 Q8_0 块，最后一个 256-thread workgroup 只有 1 个有效 warp，
+    // 同时覆盖新 silu_mul_q8_0 的 valid guard；Q8_K 部分仍按 8 个完整 sb 比较。
+    let ffn = 2080usize;
     let tokens = 3usize;
     let q8_words = (ffn / 32) * 12 * tokens;
     let q8k_words = (ffn / 256) * 76 * tokens;
@@ -3114,16 +3128,7 @@ fn fused_ops_match_unfused() {
         );
         let silu_unfused = core.op(
             "silu_mul",
-            OpParams::full(
-                ffn as u32,
-                0,
-                0,
-                0,
-                0,
-                ffn as u32,
-                ffn as u32,
-                0,
-            ),
+            OpParams::full(ffn as u32, 0, 0, 0, 0, ffn as u32, ffn as u32, 0),
             &gate_up_buffer,
             &core.scratch,
             &core.scratch,
@@ -3163,22 +3168,15 @@ fn fused_ops_match_unfused() {
         let silu_q4k = silu_fused("silu_mul_q8_k_q4k", &out_q4k);
         let silu_nobsum = silu_fused("silu_mul_q8_k_nobsum", &out_nobsum);
         // 量化参考：activation_pipelines 读未融合的 activated_ref。
-        let (ref_q8_0, ref_q4k, ref_q6k) = run_activation_references(
-            &core,
-            &activated_ref,
-            ffn,
-            q8_words,
-            q8k_words,
-        );
+        let (ref_q8_0, ref_q4k, ref_q6k) =
+            run_activation_references(&core, &activated_ref, ffn, q8_words, q8k_words);
         let mut encoder = core.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            silu_unfused
-                .record_xy(&mut pass, (ffn as u32).div_ceil(64), tokens as u32);
-            silu_q8_0.record_xy(&mut pass, (ffn / 32) as u32, tokens as u32);
+            silu_unfused.record_xy(&mut pass, (ffn as u32).div_ceil(64), tokens as u32);
+            silu_q8_0.record_xy(&mut pass, ((ffn / 32).div_ceil(8)) as u32, tokens as u32);
             silu_q4k.record_xy(&mut pass, (ffn / 256) as u32, tokens as u32);
-            silu_nobsum
-                .record_xy(&mut pass, (ffn / 256) as u32, tokens as u32);
+            silu_nobsum.record_xy(&mut pass, (ffn / 256) as u32, tokens as u32);
             ref_q8_0.record(&mut pass, (ffn / 32) as u32, tokens as u32);
             ref_q4k.record(&mut pass, (ffn / 256) as u32, tokens as u32);
             ref_q6k.record(&mut pass, (ffn / 256) as u32, tokens as u32);
@@ -3197,7 +3195,10 @@ fn fused_ops_match_unfused() {
             .zip(&ref_q8_0_words)
             .filter(|(a, b)| a != b)
             .count();
-        println!("silu_mul_q8_0: words={} mismatch={q8_mismatch}", fused_q8_0.len());
+        println!(
+            "silu_mul_q8_0: words={} mismatch={q8_mismatch}",
+            fused_q8_0.len()
+        );
         assert_eq!(q8_mismatch, 0, "silu_mul_q8_0 must be bit-exact");
 
         let q4k_mismatch = fused_q4k
@@ -3224,10 +3225,11 @@ fn fused_ops_match_unfused() {
                     .count();
             }
         }
-        println!(
-            "silu_mul_q8_k_nobsum: d/qs mismatch={nobsum_mismatch}"
+        println!("silu_mul_q8_k_nobsum: d/qs mismatch={nobsum_mismatch}");
+        assert_eq!(
+            nobsum_mismatch, 0,
+            "silu_mul_q8_k_nobsum d/qs must be bit-exact"
         );
-        assert_eq!(nobsum_mismatch, 0, "silu_mul_q8_k_nobsum d/qs must be bit-exact");
     }
 
     // ---- 3) residual_norm + 量化 融合 vs 未融合 ----
@@ -3242,9 +3244,7 @@ fn fused_ops_match_unfused() {
                 .map(|i| {
                     let k = ((i % 256) * 73 + 5) % 256;
                     let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-                    k as f32 * 0.0005 * sign
-                        + (salt as f32) * 0.017
-                        + t as f32 * 0.37
+                    k as f32 * 0.0005 * sign + (salt as f32) * 0.017 + t as f32 * 0.37
                 })
                 .collect()
         };
@@ -3268,16 +3268,7 @@ fn fused_ops_match_unfused() {
         );
         let residual_unfused = core.op(
             "residual_norm",
-            OpParams::full(
-                dim as u32,
-                eps.to_bits(),
-                0,
-                0,
-                0,
-                0,
-                dim as u32,
-                0,
-            ),
+            OpParams::full(dim as u32, eps.to_bits(), 0, 0, 0, 0, dim as u32, 0),
             &hidden_in_buffer,
             &projected_buffer,
             &weight_buffer,
@@ -3285,9 +3276,24 @@ fn fused_ops_match_unfused() {
             &normed_ref,
         );
         let hidden_fused: [Buffer; 3] = [
-            storage_buffer(&core.device, "fused-res-hidden-0", dim * res_tokens * 4, BufferUsages::COPY_SRC),
-            storage_buffer(&core.device, "fused-res-hidden-1", dim * res_tokens * 4, BufferUsages::COPY_SRC),
-            storage_buffer(&core.device, "fused-res-hidden-2", dim * res_tokens * 4, BufferUsages::COPY_SRC),
+            storage_buffer(
+                &core.device,
+                "fused-res-hidden-0",
+                dim * res_tokens * 4,
+                BufferUsages::COPY_SRC,
+            ),
+            storage_buffer(
+                &core.device,
+                "fused-res-hidden-1",
+                dim * res_tokens * 4,
+                BufferUsages::COPY_SRC,
+            ),
+            storage_buffer(
+                &core.device,
+                "fused-res-hidden-2",
+                dim * res_tokens * 4,
+                BufferUsages::COPY_SRC,
+            ),
         ];
         let out_q8_0 = storage_buffer(
             &core.device,
@@ -3321,13 +3327,68 @@ fn fused_ops_match_unfused() {
         let fused_q8_0 = fused("residual_norm_q8_0", &hidden_fused[0], &out_q8_0);
         let fused_q4k = fused("residual_norm_q8_k_q4k", &hidden_fused[1], &out_q4k);
         let fused_nobsum = fused("residual_norm_q8_k_nobsum", &hidden_fused[2], &out_nobsum);
-        let (ref_q8_0, ref_q4k, ref_q6k) = run_activation_references(
-            &core,
-            &normed_ref,
-            dim,
-            res_q8_words,
-            res_q8k_words,
+        let hidden_dual: [Buffer; 2] = [
+            storage_buffer(
+                &core.device,
+                "fused-dual-hidden-0",
+                dim * res_tokens * 4,
+                BufferUsages::COPY_SRC,
+            ),
+            storage_buffer(
+                &core.device,
+                "fused-dual-hidden-1",
+                dim * res_tokens * 4,
+                BufferUsages::COPY_SRC,
+            ),
+        ];
+        let out_dual_q4k = storage_buffer(
+            &core.device,
+            "fused-dual-q4k",
+            res_q8k_words * 4,
+            BufferUsages::COPY_SRC,
         );
+        let out_dual_nobsum = storage_buffer(
+            &core.device,
+            "fused-dual-nobsum",
+            res_q8k_words * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let out_dual_q8_0: [Buffer; 2] = [
+            storage_buffer(
+                &core.device,
+                "fused-dual-q8_0-0",
+                res_q8_words * 4,
+                BufferUsages::COPY_SRC,
+            ),
+            storage_buffer(
+                &core.device,
+                "fused-dual-q8_0-1",
+                res_q8_words * 4,
+                BufferUsages::COPY_SRC,
+            ),
+        ];
+        let fused_dual_q4k = core.op_dual(
+            "residual_norm_dual_q8_k_q4k_q8_0",
+            OpParams::full(dim as u32, eps.to_bits(), 0, 0, 0, 0, dim as u32, 0),
+            &hidden_in_buffer,
+            &projected_buffer,
+            &weight_buffer,
+            &hidden_dual[0],
+            &out_dual_q4k,
+            &out_dual_q8_0[0],
+        );
+        let fused_dual_nobsum = core.op_dual(
+            "residual_norm_dual_q8_k_nobsum_q8_0",
+            OpParams::full(dim as u32, eps.to_bits(), 0, 0, 0, 0, dim as u32, 0),
+            &hidden_in_buffer,
+            &projected_buffer,
+            &weight_buffer,
+            &hidden_dual[1],
+            &out_dual_nobsum,
+            &out_dual_q8_0[1],
+        );
+        let (ref_q8_0, ref_q4k, ref_q6k) =
+            run_activation_references(&core, &normed_ref, dim, res_q8_words, res_q8k_words);
         let mut encoder = core.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -3335,6 +3396,8 @@ fn fused_ops_match_unfused() {
             fused_q8_0.record_xy(&mut pass, 1, res_tokens as u32);
             fused_q4k.record_xy(&mut pass, 1, res_tokens as u32);
             fused_nobsum.record_xy(&mut pass, 1, res_tokens as u32);
+            fused_dual_q4k.record_xy(&mut pass, 1, res_tokens as u32);
+            fused_dual_nobsum.record_xy(&mut pass, 1, res_tokens as u32);
             ref_q8_0.record(&mut pass, (dim / 32) as u32, res_tokens as u32);
             ref_q4k.record(&mut pass, (dim / 256) as u32, res_tokens as u32);
             ref_q6k.record(&mut pass, (dim / 256) as u32, res_tokens as u32);
@@ -3350,7 +3413,10 @@ fn fused_ops_match_unfused() {
                 .filter(|(a, b)| a != b)
                 .count();
             println!("residual hidden_out[{index}]: mismatch={mismatch}");
-            assert_eq!(mismatch, 0, "residual hidden_out[{index}] must be bit-exact");
+            assert_eq!(
+                mismatch, 0,
+                "residual hidden_out[{index}] must be bit-exact"
+            );
         }
 
         let fused_q8_0_words = read_u32(&core, &out_q8_0, res_q8_words);
@@ -3389,6 +3455,62 @@ fn fused_ops_match_unfused() {
             &nobsum_masked,
             &ref_q6k_words,
             true,
+        );
+
+        for (index, hidden) in hidden_dual.iter().enumerate() {
+            let words = read_u32(&core, hidden, dim * res_tokens);
+            let mismatch = words
+                .iter()
+                .zip(&hidden_ref_words)
+                .filter(|(a, b)| a != b)
+                .count();
+            println!("dual residual hidden_out[{index}]: mismatch={mismatch}");
+            assert_eq!(
+                mismatch, 0,
+                "dual residual hidden_out[{index}] must be bit-exact"
+            );
+        }
+        for (index, output) in out_dual_q8_0.iter().enumerate() {
+            let words = read_u32(&core, output, res_q8_words);
+            let mismatch = words
+                .iter()
+                .zip(&ref_q8_0_words)
+                .filter(|(a, b)| a != b)
+                .count();
+            println!(
+                "dual residual q8_0[{index}]: words={} mismatch={mismatch}",
+                words.len()
+            );
+            assert_eq!(mismatch, 0, "dual residual q8_0[{index}] must be bit-exact");
+        }
+        let fused_dual_q4k_words = read_u32(&core, &out_dual_q4k, res_q8k_words);
+        let dual_q4k_mismatch = fused_dual_q4k_words
+            .iter()
+            .zip(&ref_q4k_words)
+            .filter(|(a, b)| a != b)
+            .count();
+        println!("dual residual q8_k_q4k: mismatch={dual_q4k_mismatch}");
+        assert_eq!(
+            dual_q4k_mismatch, 0,
+            "dual residual q8_k_q4k must be bit-exact"
+        );
+
+        let fused_dual_nobsum_words = read_u32(&core, &out_dual_nobsum, res_q8k_words);
+        let mut dual_nobsum_masked = fused_dual_nobsum_words;
+        for block in 0..(dim / 256) * res_tokens {
+            for word in 0..8usize {
+                dual_nobsum_masked[block * 76 + 4 + word] = ref_q6k_words[block * 76 + 4 + word];
+            }
+        }
+        let dual_nobsum_mismatch = dual_nobsum_masked
+            .iter()
+            .zip(&ref_q6k_words)
+            .filter(|(a, b)| a != b)
+            .count();
+        println!("dual residual q8_k_nobsum d/qs: mismatch={dual_nobsum_mismatch}");
+        assert_eq!(
+            dual_nobsum_mismatch, 0,
+            "dual residual q8_k_nobsum d/qs must be bit-exact"
         );
     }
 }

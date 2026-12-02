@@ -531,10 +531,18 @@ fn push_q4k_gemm_bk32_compute(s: &mut String, buf: u32) {
     };
     let sm = buf * 132;
     let sd = buf * 64;
-    writeln!(s, "                {{ // buf {buf}：先 m 项（释放 wm/xbs），后 d 项 dot8。").unwrap();
+    writeln!(
+        s,
+        "                {{ // buf {buf}：先 m 项（释放 wm/xbs），后 d 项 dot8。"
+    )
+    .unwrap();
     // m 项：xbs = bsum * d_x（预折叠 f32），wm = m * dmin。
     for r in 0..4u32 {
-        writeln!(s, "                let wm{r} = w_m_smem[{sd}u + lr0 + {r}u];").unwrap();
+        writeln!(
+            s,
+            "                let wm{r} = w_m_smem[{sd}u + lr0 + {r}u];"
+        )
+        .unwrap();
     }
     for t in 0..8u32 {
         let off = t * 8;
@@ -552,7 +560,11 @@ fn push_q4k_gemm_bk32_compute(s: &mut String, buf: u32) {
     }
     // d 项：wd = sc * d（预折叠 f32），dot8 覆盖整个 32-权重子块。
     for r in 0..4u32 {
-        writeln!(s, "                let wd{r} = w_sc_smem[{sd}u + lr0 + {r}u];").unwrap();
+        writeln!(
+            s,
+            "                let wd{r} = w_sc_smem[{sd}u + lr0 + {r}u];"
+        )
+        .unwrap();
     }
     for r in 0..4u32 {
         writeln!(s, "                let wa{r} = w_smem[{sm}u + lr0 + {r}u];").unwrap();
@@ -575,11 +587,7 @@ fn push_q4k_gemm_bk32_compute(s: &mut String, buf: u32) {
             "                    let xb = x_smem[{sm}u + 66u + lt0 + {off}u];"
         )
         .unwrap();
-        writeln!(
-            s,
-            "                    let dx = x_d_smem[lt0 + {off}u];"
-        )
-        .unwrap();
+        writeln!(s, "                    let dx = x_d_smem[lt0 + {off}u];").unwrap();
         for r in 0..4u32 {
             let (acc, comp) = acc_name(t, r);
             writeln!(
@@ -832,10 +840,10 @@ fn push_q6k_gemm_bk64_compute(s: &mut String) {
     const COMPS: [&str; 4] = ["x", "y", "z", "w"];
     s.push_str(
         r#"                for (var v4 = 0u; v4 < 4u; v4++) {
-                    let wd0 = w_sc_smem[lr0 * 4u + v4];
-                    let wd1 = w_sc_smem[(lr0 + 1u) * 4u + v4];
-                    let wd2 = w_sc_smem[(lr0 + 2u) * 4u + v4];
-                    let wd3 = w_sc_smem[(lr0 + 3u) * 4u + v4];
+                    let wd0 = w_sc_smem[v4 * 66u + lr0];
+                    let wd1 = w_sc_smem[v4 * 66u + lr0 + 1u];
+                    let wd2 = w_sc_smem[v4 * 66u + lr0 + 2u];
+                    let wd3 = w_sc_smem[v4 * 66u + lr0 + 3u];
                     let w0 = w_smem[v4 * 66u + lr0];
                     let w1 = w_smem[v4 * 66u + lr0 + 1u];
                     let w2 = w_smem[v4 * 66u + lr0 + 2u];
@@ -888,10 +896,11 @@ pub fn gemm_q6k_shader_source() -> String {
     const Q6K_ACT_VEC4: u32 = 19u;
 
     // [v4][idx] 布局（stride 66）：每 quarter 4 vec4 x 64 行（token）。
-    // w_sc_smem = 64 行 x 4 个预折叠 f32 scale；x_d_smem = 64 token 的 d_x。
+    // w_sc_smem = 64 行 x 4 个预折叠 f32 scale（stride 66 消除 2-way bank conflict）；
+    // x_d_smem = 64 token 的 d_x。
     var<workgroup> w_smem: array<vec4<u32>, 264>;
     var<workgroup> x_smem: array<vec4<u32>, 264>;
-    var<workgroup> w_sc_smem: array<f32, 256>;
+    var<workgroup> w_sc_smem: array<f32, 264>;
     var<workgroup> x_d_smem: array<f32, 64>;
 
     // 没有 early return：空分段（Split-K 尾段）也走到 store（写全 0 部分和给
@@ -948,29 +957,30 @@ pub fn gemm_q6k_shader_source() -> String {
         var acc2_hi = vec4<f32>(0.0);
         var acc3_hi = vec4<f32>(0.0);
 
+        // dw/xd 每个 super-block 只读一次；q_start = sb_start * 4u 保证首轮 qq == 0u。
+        var dw = 0.0;
+        var xd = 0.0;
         for (var qi = q_start; qi < q_end; qi++) {
             let ab = (qi >> 2u) * Q6K_ACT_VEC4;
             let qq = qi & 3u;
             let sc_sb = (load_rg16 * total_sbs + (qi >> 2u)) * 80u;
             var ql = vec4<u32>(0u);
             var qh = vec4<u32>(0u);
-            var dw = 0.0;
             var sc = 0u;
             if (w_ok) {
                 ql = weight[(load_rg16 * total_q + qi) * 48u + lane];
                 qh = weight[(load_rg16 * total_q + qi) * 48u + 32u + row_in_wg];
                 if (half == 0u) {
-                    dw = unpack2x16float(weight_scale[sc_sb + row_in_wg]).x;
+                    if (qq == 0u) { dw = unpack2x16float(weight_scale[sc_sb + row_in_wg]).x; }
                     sc = weight_scale[sc_sb + 16u + qq * 16u + row_in_wg];
                 }
             }
             var xlo = vec4<u32>(0u);
             var xhi = vec4<u32>(0u);
-            var xd = 0.0;
             if (x_ok) {
                 xlo = input[x_tok_base + ab + 3u + qq * 4u + half];
                 xhi = input[x_tok_base + ab + 5u + qq * 4u + half];
-                if (half == 0u) { xd = bitcast<f32>(input[x_tok_base + ab].x); }
+                if (half == 0u && qq == 0u) { xd = bitcast<f32>(input[x_tok_base + ab].x); }
             }
             // 解包：ql 低/高 nibble 流 + qh 2-bit 高位 -> q6_signed 直接得到 [-32..31]。
             w_smem[half * 66u + load_idx] =
@@ -980,7 +990,7 @@ pub fn gemm_q6k_shader_source() -> String {
             if (half == 0u) {
                 let si = bitcast<i32>(sc);
                 for (var j = 0u; j < 4u; j++) {
-                    w_sc_smem[w_row * 4u + j] = f32(extractBits(si, j * 8u, 8u)) * dw;
+                    w_sc_smem[j * 66u + w_row] = f32(extractBits(si, j * 8u, 8u)) * dw;
                 }
             }
             x_smem[half * 66u + load_idx] = xlo;
@@ -1099,7 +1109,7 @@ fn push_iq3s_gemm_bk64_compute(s: &mut String) {
         for r in 0..4u32 {
             writeln!(
                 s,
-                "                    let wd{r} = w_sc_smem[(lr0 + {r}u) * 2u + {sub}u];"
+                "                    let wd{r} = w_sc_smem[{sub}u * 66u + lr0 + {r}u];"
             )
             .unwrap();
             writeln!(
@@ -1126,7 +1136,11 @@ fn push_iq3s_gemm_bk64_compute(s: &mut String) {
                 "                        let xb = x_smem[{v_b}u * 66u + lt0 + {off}u];"
             )
             .unwrap();
-            writeln!(s, "                        let dx = x_d_smem[lt0 + {off}u];").unwrap();
+            writeln!(
+                s,
+                "                        let dx = x_d_smem[lt0 + {off}u];"
+            )
+            .unwrap();
             for r in 0..4u32 {
                 let (acc, comp) = if t < 4 {
                     (format!("acc{r}_lo"), COMPS[t as usize])
@@ -1161,11 +1175,11 @@ pub fn gemm_iq3s_shader_source() -> String {
     const IQ_ACT_VEC4: u32 = 19u;
 
     // [v4][idx] 布局（stride 66）：每 quarter 4 vec4 x 64 行（token）。
-    // w_sc_smem = 64 行 x 2 个预折叠 f32 scale（sub=0/1，两个 16-权重子块共享
-    // 一个 32-权重组的 ls*d）；x_d_smem = 64 token 的 d_x。
+    // w_sc_smem = 64 行 x 2 个预折叠 f32 scale（stride 66 消除 2-way bank conflict；
+    // sub=0/1，两个 16-权重子块共享一个 32-权重组的 ls*d）；x_d_smem = 64 token 的 d_x。
     var<workgroup> w_smem: array<vec4<u32>, 264>;
     var<workgroup> x_smem: array<vec4<u32>, 264>;
-    var<workgroup> w_sc_smem: array<f32, 128>;
+    var<workgroup> w_sc_smem: array<f32, 132>;
     var<workgroup> x_d_smem: array<f32, 64>;
 
     // 没有 early return：空分段（Split-K 尾段）也走到 store（写全 0 部分和给
@@ -1240,7 +1254,7 @@ pub fn gemm_iq3s_shader_source() -> String {
                 iq3s_unpack_vec4(raw.x, raw.w & 0xfu, raw.z & 0xffffu);
             w_smem[(half * 2u + 1u) * 66u + w_row] =
                 iq3s_unpack_vec4(raw.y, (raw.w >> 4u) & 0xfu, raw.z >> 16u);
-            w_sc_smem[w_row * 2u + half] =
+            w_sc_smem[half * 66u + w_row] =
                 f32((raw.w >> 8u) & 0xffu) * unpack2x16float(raw.w).y;
             x_smem[half * 66u + load_idx] = xlo;
             x_smem[(2u + half) * 66u + load_idx] = xhi;
@@ -1369,11 +1383,11 @@ pub fn gemm_iq2s_shader_source() -> String {
     const IQ_ACT_VEC4: u32 = 19u;
 
     // [v4][idx] 布局（stride 66）：每 quarter 4 vec4 x 64 行（token）。
-    // w_sc_smem = 64 行 x 4 个预折叠 f32 scale（每 16-权重子块一个 ls*d）；
-    // x_d_smem = 64 token 的 d_x。
+    // w_sc_smem = 64 行 x 4 个预折叠 f32 scale（stride 66 消除 2-way bank conflict；
+    // 每 16-权重子块一个 ls*d）；x_d_smem = 64 token 的 d_x。
     var<workgroup> w_smem: array<vec4<u32>, 264>;
     var<workgroup> x_smem: array<vec4<u32>, 264>;
-    var<workgroup> w_sc_smem: array<f32, 256>;
+    var<workgroup> w_sc_smem: array<f32, 264>;
     var<workgroup> x_d_smem: array<f32, 64>;
 
     // 没有 early return：空分段（Split-K 尾段）也走到 store（写全 0 部分和给
@@ -1457,8 +1471,8 @@ pub fn gemm_iq2s_shader_source() -> String {
                 iq2s_unpack_vec4(qw & 0xffffu, qh_b & 0xfu, sw & 0xffffu);
             w_smem[(half * 2u + 1u) * 66u + w_row] =
                 iq2s_unpack_vec4(qw >> 16u, (qh_b >> 4u) & 0xfu, sw >> 16u);
-            w_sc_smem[w_row * 4u + half * 2u] = f32(1u + 2u * (sc_b & 0xfu)) * dw;
-            w_sc_smem[w_row * 4u + half * 2u + 1u] = f32(1u + 2u * (sc_b >> 4u)) * dw;
+            w_sc_smem[(half * 2u) * 66u + w_row] = f32(1u + 2u * (sc_b & 0xfu)) * dw;
+            w_sc_smem[(half * 2u + 1u) * 66u + w_row] = f32(1u + 2u * (sc_b >> 4u)) * dw;
             x_smem[half * 66u + load_idx] = xlo;
             x_smem[(2u + half) * 66u + load_idx] = xhi;
             if (half == 0u) { x_d_smem[load_idx] = xd; }

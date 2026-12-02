@@ -1248,6 +1248,31 @@ impl WgpuLinear {
         tokens: usize,
         shared_activation: Option<&Buffer>,
     ) -> Result<Self> {
+        Self::new_fused_with_dual_scratch(
+            core,
+            model,
+            tensors,
+            input,
+            output,
+            tokens,
+            shared_activation,
+            None,
+        )
+    }
+
+    /// 融合 QKV 可为 Q8_0 group 额外提供独立的 activation scratch；K/IQ group
+    /// 仍使用 `shared_activation`，从而让 dual-quant residual 的一次写入覆盖两组。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_fused_with_dual_scratch(
+        core: Arc<WgpuCore>,
+        model: &HunyuanDense,
+        tensors: &[&QuantTensor],
+        input: &Buffer,
+        output: &Buffer,
+        tokens: usize,
+        shared_activation: Option<&Buffer>,
+        shared_q8_0: Option<&Buffer>,
+    ) -> Result<Self> {
         let first = tensors
             .first()
             .context("fused linear requires at least one tensor")?;
@@ -1281,6 +1306,11 @@ impl WgpuLinear {
         for (s, e) in spans {
             let slice = &tensors[s..e];
             let group_rows: usize = slice.iter().map(|tensor| tensor.rows()).sum();
+            let group_shared_activation = if slice[0].quant() == QuantType::Q8_0 {
+                shared_q8_0.or(shared_activation)
+            } else {
+                shared_activation
+            };
             groups.push(LinearGroup::new(
                 core.clone(),
                 model,
@@ -1291,7 +1321,7 @@ impl WgpuLinear {
                 total_rows,
                 row_offset,
                 allow_split_k,
-                shared_activation,
+                group_shared_activation,
             )?);
             row_offset += group_rows;
         }
