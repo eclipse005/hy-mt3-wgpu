@@ -62,7 +62,6 @@ pub struct InferenceEngine {
     tokenizer: Tokenizer,
     backend: Box<dyn Backend>,
     generation: GenerationConfig,
-    sampler: Sampler,
     kind: BackendKind,
     context_size: usize,
     fallback_to_cpu: bool,
@@ -98,13 +97,12 @@ impl InferenceEngine {
                 Err(error) => return Err(error),
             },
         };
-        let sampler = Sampler::new(generation.clone())?;
+        let _ = Sampler::new(generation.clone())?;
         Ok(Self {
             model,
             tokenizer,
             backend,
             generation,
-            sampler,
             kind,
             context_size: load.context_size,
             fallback_to_cpu: load.fallback_to_cpu,
@@ -123,14 +121,46 @@ impl InferenceEngine {
         self.backend.name()
     }
 
+    pub fn context_size(&self) -> usize {
+        self.context_size
+    }
+
+    pub fn generation_config(&self) -> &GenerationConfig {
+        &self.generation
+    }
+
+    pub fn set_generation_config(&mut self, generation: GenerationConfig) -> Result<()> {
+        let _ = Sampler::new(generation.clone())?;
+        self.generation = generation;
+        Ok(())
+    }
+
     pub fn generate(&mut self, messages: &[Message]) -> Result<GenerationResult> {
+        let generation = self.generation.clone();
+        self.generate_with_config(messages, &generation)
+    }
+
+    pub fn generate_with_config(
+        &mut self,
+        messages: &[Message],
+        generation: &GenerationConfig,
+    ) -> Result<GenerationResult> {
         let prompt = self.tokenizer.apply_chat_template(messages, true)?;
-        self.generate_tokens(&prompt)
+        self.generate_tokens_with_config(&prompt, generation)
     }
 
     pub fn generate_prompt(&mut self, prompt: &str) -> Result<GenerationResult> {
+        let generation = self.generation.clone();
+        self.generate_prompt_with_config(prompt, &generation)
+    }
+
+    pub fn generate_prompt_with_config(
+        &mut self,
+        prompt: &str,
+        generation: &GenerationConfig,
+    ) -> Result<GenerationResult> {
         let messages = [Message::user(prompt)];
-        self.generate(&messages)
+        self.generate_with_config(&messages, generation)
     }
 
     pub fn translate(&mut self, text: &str, target_language: &str) -> Result<GenerationResult> {
@@ -215,29 +245,34 @@ impl InferenceEngine {
     }
 
     pub fn generate_tokens(&mut self, prompt: &[u32]) -> Result<GenerationResult> {
-        match self.generate_tokens_inner(prompt) {
+        let generation = self.generation.clone();
+        self.generate_tokens_with_config(prompt, &generation)
+    }
+
+    pub fn generate_tokens_with_config(
+        &mut self,
+        prompt: &[u32],
+        generation: &GenerationConfig,
+    ) -> Result<GenerationResult> {
+        match self.generate_tokens_inner(prompt, generation) {
             Err(error) if self.can_fallback(&error) => {
                 self.fallback();
-                self.generate_tokens_inner(prompt)
+                self.generate_tokens_inner(prompt, generation)
             }
             result => result,
         }
     }
 
-    fn generate_tokens_inner(&mut self, prompt: &[u32]) -> Result<GenerationResult> {
-        if prompt.is_empty() {
-            bail!("cannot generate from an empty prompt");
-        }
-        if prompt.len().saturating_add(self.generation.max_tokens) > self.context_size {
-            bail!(
-                "prompt plus max_tokens exceeds configured KV capacity {}",
-                self.context_size
-            );
-        }
+    fn generate_tokens_inner(
+        &mut self,
+        prompt: &[u32],
+        generation: &GenerationConfig,
+    ) -> Result<GenerationResult> {
+        let max_tokens = resolve_max_tokens(prompt.len(), generation.max_tokens, self.context_size)?;
+        let mut sampler = Sampler::new(generation.clone())?;
         self.backend.reset();
-        self.sampler.reset(self.generation.seed);
         for token in prompt {
-            self.sampler.accept(*token);
+            sampler.accept(*token);
         }
 
         let prompt_start = Instant::now();
@@ -258,17 +293,17 @@ impl InferenceEngine {
 
         let decode_start = Instant::now();
         let mut generated = Vec::new();
-        for _ in 0..self.generation.max_tokens {
-            let token = self.sampler.sample(
+        for _ in 0..max_tokens {
+            let token = sampler.sample(
                 &logits,
                 self.tokenizer.eos_token,
-                self.generation.ignore_eos,
+                generation.ignore_eos,
             )?;
-            if token == self.tokenizer.eos_token && !self.generation.ignore_eos {
+            if token == self.tokenizer.eos_token && !generation.ignore_eos {
                 break;
             }
             generated.push(token);
-            if generated.len() == self.generation.max_tokens {
+            if generated.len() == max_tokens {
                 break;
             }
             let position = prompt.len() + generated.len() - 1;
@@ -284,5 +319,46 @@ impl InferenceEngine {
             prompt_ms,
             decode_ms,
         })
+    }
+}
+
+fn resolve_max_tokens(
+    prompt_len: usize,
+    requested_max_tokens: usize,
+    context_size: usize,
+) -> Result<usize> {
+    if prompt_len == 0 {
+        bail!("cannot generate from an empty prompt");
+    }
+    if prompt_len > context_size {
+        bail!(
+            "prompt has {} tokens, configured KV capacity is {}",
+            prompt_len,
+            context_size
+        );
+    }
+    let available = context_size - prompt_len;
+    if requested_max_tokens > 0 && available == 0 {
+        bail!(
+            "prompt has {} tokens, leaving no KV capacity for generation (configured KV capacity is {})",
+            prompt_len,
+            context_size
+        );
+    }
+    Ok(requested_max_tokens.min(available))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_max_tokens;
+
+    #[test]
+    fn resolve_max_tokens_clamps_to_remaining_context() {
+        assert_eq!(resolve_max_tokens(180, 4096, 4096).unwrap(), 3916);
+        assert_eq!(resolve_max_tokens(180, 256, 4096).unwrap(), 256);
+        assert_eq!(resolve_max_tokens(4096, 0, 4096).unwrap(), 0);
+        assert!(resolve_max_tokens(0, 16, 4096).is_err());
+        assert!(resolve_max_tokens(4096, 1, 4096).is_err());
+        assert!(resolve_max_tokens(4097, 1, 4096).is_err());
     }
 }

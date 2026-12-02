@@ -23,7 +23,7 @@ struct Args {
     no_fallback: bool,
     #[arg(long, default_value_t = 4096)]
     ctx_size: usize,
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 4096)]
     max_tokens: usize,
     #[arg(long, default_value_t = 0.7)]
     temperature: f32,
