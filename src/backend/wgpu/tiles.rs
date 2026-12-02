@@ -44,5 +44,5 @@ pub(super) const MMVQ_MAX_TOKENS: u32 = 16;
 /// （最多 MAX_SPLIT_K 段，每段至少 MIN_PAIRS_PER_SPLIT 对块 = 1024 列），再用轻量
 /// vec4 reduce pass 合并，消除小行张量（down/o/qkv）的 wave tail。
 pub(super) const MAX_SPLIT_K: u32 = 4;
-pub(super) const TARGET_SPLIT_K_WGS: u32 = 192;
+pub(super) const TARGET_SPLIT_K_WGS: u32 = 384;
 pub(super) const MIN_PAIRS_PER_SPLIT: u32 = 16;

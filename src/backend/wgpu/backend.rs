@@ -54,30 +54,49 @@ impl FusedAct {
     }
 }
 
-/// 该组张量能否走融合激活路径：全部同量化类型、列数满足打包对齐、设备支持
-/// 对应 dp4a kernel（HY_NO_DP4A=1 / F32 / F16 / 混量化 QKV 都返回 None）。
+/// 该组张量能否走融合激活路径：全部张量共用同一种打包激活格式、列数满足
+/// 打包对齐、设备支持对应 dp4a kernel（HY_NO_DP4A=1 / F32 / F16 / 混入
+/// Q8_0 的混量化都返回 None）。Q8_K 家族（Q4_K/Q6_K/IQ2_S/IQ3_S）内部允许
+/// 混合：打包布局同为 76 u32/sb（d + bsum 区 + qs），Q4_K 消费者读 bsum，
+/// Q6_K/IQ2_S/IQ3_S 的 dp4a kernel 不读 bsum（忽略即可），所以只要任一张量
+/// 是 Q4_K 就用写 bsum 的 Q8KQ4K 格式（如 7B-Q4_K_M 的 q/k=Q4_K + v=Q6_K）。
 fn fused_act_kind(
     core: &WgpuCore,
     tensors: &[&QuantTensor],
     cols: usize,
     max_dim: Option<usize>,
 ) -> Option<FusedAct> {
-    let first = tensors.first()?;
-    let quant = first.quant();
-    if tensors.iter().any(|tensor| tensor.quant() != quant) {
-        return None;
-    }
+    // 空组退回未融合路径（all/any 对空切片的语义会误判为 NoBsum）。
+    tensors.first()?;
     if max_dim.is_some_and(|max| cols > max) {
         return None;
     }
-    match quant {
-        QuantType::Q8_0 if cols.is_multiple_of(32) => Some(FusedAct::Q8_0),
-        QuantType::Q4_K if core.q4k_dp4a && cols.is_multiple_of(256) => Some(FusedAct::Q8KQ4K),
-        QuantType::Q6_K if core.q6k_dp4a && cols.is_multiple_of(256) => Some(FusedAct::Q8KNoBsum),
-        QuantType::IQ2_S if core.iq2s_dp4a && cols.is_multiple_of(256) => Some(FusedAct::Q8KNoBsum),
-        QuantType::IQ3_S if core.iq3s_dp4a && cols.is_multiple_of(256) => Some(FusedAct::Q8KNoBsum),
-        _ => None,
+    if tensors
+        .iter()
+        .all(|tensor| tensor.quant() == QuantType::Q8_0)
+    {
+        return cols
+            .is_multiple_of(32)
+            .then_some(FusedAct::Q8_0);
     }
+    let dp4a_ok = tensors.iter().all(|tensor| match tensor.quant() {
+        QuantType::Q4_K => core.q4k_dp4a,
+        QuantType::Q6_K => core.q6k_dp4a,
+        QuantType::IQ2_S => core.iq2s_dp4a,
+        QuantType::IQ3_S => core.iq3s_dp4a,
+        _ => false,
+    });
+    if !dp4a_ok || !cols.is_multiple_of(256) {
+        return None;
+    }
+    let any_q4k = tensors
+        .iter()
+        .any(|tensor| tensor.quant() == QuantType::Q4_K);
+    Some(if any_q4k {
+        FusedAct::Q8KQ4K
+    } else {
+        FusedAct::Q8KNoBsum
+    })
 }
 
 /// 与 `LinearGroup::new` 的共享 activation scratch 判定同一公式：容量装不下时
@@ -310,7 +329,12 @@ impl WgpuBackend {
                 }
                 fused_act_kind(&core, &[&layer.gate, &layer.up], cfg.hidden_size, Some(4096))
                     .filter(|_| {
-                        fits_shared_scratch(&core, &[&layer.gate], act_scratch_bytes, chunk)
+                        fits_shared_scratch(
+                            &core,
+                            &[&layer.gate, &layer.up],
+                            act_scratch_bytes,
+                            chunk,
+                        )
                     })
             })
             .collect();
@@ -324,7 +348,14 @@ impl WgpuBackend {
                     return None;
                 }
                 fused_act_kind(&core, &[&next.q, &next.k, &next.v], cfg.hidden_size, Some(4096))
-                    .filter(|_| fits_shared_scratch(&core, &[&next.q], act_scratch_bytes, chunk))
+                    .filter(|_| {
+                        fits_shared_scratch(
+                            &core,
+                            &[&next.q, &next.k, &next.v],
+                            act_scratch_bytes,
+                            chunk,
+                        )
+                    })
             })
             .collect();
 

@@ -1524,6 +1524,50 @@ fn shader_sources_validate() {
             super::super::wgpu_shader::q8_0_scalar_shader(),
         ),
         ("ops", super::super::wgpu_ops::shader_source()),
+        // Phase 4B：subgroup 变体（Capabilities::SUBGROUP + subgroup 归约）也要过 naga
+        // 校验。5 种 dp4a decode / 5 种 MMVQ / ops 都有 subgroup 版本；generic
+        // 标量回退与 q8_0_scalar 保持无 subgroup（最大保守）。
+        (
+            "linear_q8_sub",
+            super::super::wgpu_shader::shader_source_for(crate::gguf::QuantType::Q8_0, true),
+        ),
+        (
+            "linear_q4k_sub",
+            super::super::wgpu_shader::shader_source_for(crate::gguf::QuantType::Q4_K, true),
+        ),
+        (
+            "linear_q6k_sub",
+            super::super::wgpu_shader::shader_source_for(crate::gguf::QuantType::Q6_K, true),
+        ),
+        (
+            "linear_iq2s_sub",
+            super::super::wgpu_shader::shader_source_for(crate::gguf::QuantType::IQ2_S, true),
+        ),
+        (
+            "linear_iq3s_sub",
+            super::super::wgpu_shader::shader_source_for(crate::gguf::QuantType::IQ3_S, true),
+        ),
+        (
+            "mmvq_q8_sub",
+            super::super::wgpu_shader::mmvq_q8_shader_source_for(true),
+        ),
+        (
+            "mmvq_q4k_sub",
+            super::super::wgpu_shader::mmvq_q4k_shader_source_for(true),
+        ),
+        (
+            "mmvq_q6k_sub",
+            super::super::wgpu_shader::mmvq_q6k_shader_source_for(true),
+        ),
+        (
+            "mmvq_iq2s_sub",
+            super::super::wgpu_shader::mmvq_iq2s_shader_source_for(true),
+        ),
+        (
+            "mmvq_iq3s_sub",
+            super::super::wgpu_shader::mmvq_iq3s_shader_source_for(true),
+        ),
+        ("ops_sub", super::super::wgpu_ops::shader_source_for(true)),
         (
             "activation_q8",
             super::super::wgpu_activation::shader_source(crate::gguf::QuantType::Q8_0),
@@ -1560,7 +1604,7 @@ fn shader_tiles_match_rust() {
     }
 
     // 5 种 dp4a 格式（Q8_0 / Q4_K / Q6_K / IQ2_S / IQ3_S）统一 rg16 decode
-    //（16 行 x 16 lane 合并读）。
+    //（16 行 x 16 lane 合并读）；subgroup 变体只换归约尾，常量必须一致。
     for (name, quant) in [
         ("q8", crate::gguf::QuantType::Q8_0),
         ("q4k", crate::gguf::QuantType::Q4_K),
@@ -1569,16 +1613,19 @@ fn shader_tiles_match_rust() {
         ("iq3s", crate::gguf::QuantType::IQ3_S),
     ] {
         let decode = super::super::wgpu_shader::shader_source(quant);
-        assert_eq!(
-            wgsl_const(&decode, "ROWS_PER_WG"),
-            super::tiles::DECODE_ROWS_PER_WG,
-            "{name} decode ROWS_PER_WG"
-        );
-        assert_eq!(
-            wgsl_const(&decode, "LANES_PER_ROW"),
-            super::tiles::DECODE_LANES_PER_ROW,
-            "{name} decode LANES_PER_ROW"
-        );
+        let decode_sub = super::super::wgpu_shader::shader_source_for(quant, true);
+        for (tag, source) in [("decode", decode), ("decode_sub", decode_sub)] {
+            assert_eq!(
+                wgsl_const(&source, "ROWS_PER_WG"),
+                super::tiles::DECODE_ROWS_PER_WG,
+                "{name} {tag} ROWS_PER_WG"
+            );
+            assert_eq!(
+                wgsl_const(&source, "LANES_PER_ROW"),
+                super::tiles::DECODE_LANES_PER_ROW,
+                "{name} {tag} LANES_PER_ROW"
+            );
+        }
     }
 
     let gemm = super::super::wgpu_shader::gemm_shader_source();
@@ -1607,29 +1654,51 @@ fn shader_tiles_match_rust() {
     // Q8_0 与 K 量化共用 BM=64 x BT=64 的协同装填分块。
 
     // MMVQ：5 种 dp4a 格式统一 16 行重排行组（16 lane/行），token 分块锁在
-    // tiles::MMVQ_TOKENS。
-    for (name, mmvq) in [
-        ("q8", super::super::wgpu_shader::mmvq_q8_shader_source()),
-        ("q4k", super::super::wgpu_shader::mmvq_q4k_shader_source()),
-        ("q6k", super::super::wgpu_shader::mmvq_q6k_shader_source()),
-        ("iq2s", super::super::wgpu_shader::mmvq_iq2s_shader_source()),
-        ("iq3s", super::super::wgpu_shader::mmvq_iq3s_shader_source()),
+    // tiles::MMVQ_TOKENS；subgroup 变体常量一致。
+    for (name, mmvq, mmvq_sub) in [
+        (
+            "q8",
+            super::super::wgpu_shader::mmvq_q8_shader_source(),
+            super::super::wgpu_shader::mmvq_q8_shader_source_for(true),
+        ),
+        (
+            "q4k",
+            super::super::wgpu_shader::mmvq_q4k_shader_source(),
+            super::super::wgpu_shader::mmvq_q4k_shader_source_for(true),
+        ),
+        (
+            "q6k",
+            super::super::wgpu_shader::mmvq_q6k_shader_source(),
+            super::super::wgpu_shader::mmvq_q6k_shader_source_for(true),
+        ),
+        (
+            "iq2s",
+            super::super::wgpu_shader::mmvq_iq2s_shader_source(),
+            super::super::wgpu_shader::mmvq_iq2s_shader_source_for(true),
+        ),
+        (
+            "iq3s",
+            super::super::wgpu_shader::mmvq_iq3s_shader_source(),
+            super::super::wgpu_shader::mmvq_iq3s_shader_source_for(true),
+        ),
     ] {
-        assert_eq!(
-            wgsl_const(&mmvq, "ROWS_PER_WG"),
-            super::tiles::DECODE_ROWS_PER_WG,
-            "{name} mmvq ROWS_PER_WG"
-        );
-        assert_eq!(
-            wgsl_const(&mmvq, "LANES_PER_ROW"),
-            super::tiles::DECODE_LANES_PER_ROW,
-            "{name} mmvq LANES_PER_ROW"
-        );
-        assert_eq!(
-            wgsl_const(&mmvq, "MMVQ_BT"),
-            super::tiles::MMVQ_TOKENS,
-            "{name} mmvq MMVQ_BT"
-        );
+        for (tag, source) in [("mmvq", mmvq), ("mmvq_sub", mmvq_sub)] {
+            assert_eq!(
+                wgsl_const(&source, "ROWS_PER_WG"),
+                super::tiles::DECODE_ROWS_PER_WG,
+                "{name} {tag} ROWS_PER_WG"
+            );
+            assert_eq!(
+                wgsl_const(&source, "LANES_PER_ROW"),
+                super::tiles::DECODE_LANES_PER_ROW,
+                "{name} {tag} LANES_PER_ROW"
+            );
+            assert_eq!(
+                wgsl_const(&source, "MMVQ_BT"),
+                super::tiles::MMVQ_TOKENS,
+                "{name} {tag} MMVQ_BT"
+            );
+        }
     }
 }
 

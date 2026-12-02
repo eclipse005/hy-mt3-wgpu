@@ -981,14 +981,18 @@ impl LinearGroup {
             );
         } else {
             let sbs = chunk.params_data.cols / 256;
-            let max_sk = (sbs / 4).clamp(1, MAX_SPLIT_K);
+            let (row_tile, token_tile) = (GEMM_K_ROWS, GEMM_K_TOKENS);
+            let base = rows.div_ceil(row_tile) * tokens.div_ceil(token_tile);
+            // base >= 96 时每分片至少 8 个 sb = 2048 列（允许 7B o/q 4096x4096 走
+            // split_k=2 填满高占用率 Q6_K 的 wave，down 14336x4096 走 split_k=3）；
+            // 小行张量（base < 96）放宽到每分片 4 sb。
+            let min_sbs_per_split = if base >= 96 { 8 } else { 4 };
+            let max_sk = (sbs / min_sbs_per_split).clamp(1, MAX_SPLIT_K);
             let can_split = allow_split_k
                 && chunk.split_bind_group.is_some()
                 && self.split_reduce.is_some()
                 && max_sk > 1;
             // 四种 K 量化现在共用 BM=64 x BT=64 的协同装填 kernel。
-            let (row_tile, token_tile) = (GEMM_K_ROWS, GEMM_K_TOKENS);
-            let base = rows.div_ceil(row_tile) * tokens.div_ceil(token_tile);
             let split_k = if can_split && base < TARGET_SPLIT_K_WGS {
                 TARGET_SPLIT_K_WGS.div_ceil(base).clamp(1, max_sk)
             } else {
@@ -1303,19 +1307,17 @@ impl WgpuLinear {
 
     /// 跳过 activation 量化 dispatch：前序融合算子（silu_mul_q8_* /
     /// residual_norm_q8_*）已经把打包激活直接写进了本 group 绑定的共享
-    /// activation scratch，linear kernel 直接读。
+    /// activation scratch，linear kernel 直接读。混量化 fused QKV（如 q/k=Q4_K
+    /// + v=Q6_K）拆出的多 group 共用同一份 76-u32/sb 打包激活（Q6_K/IQ2_S/IQ3_S
+    /// 不读 bsum 区），所以每个 group 都直接读同一 scratch。
     pub(super) fn record_prequantized(&self, pass: &mut ComputePass<'_>, tokens: usize) {
         let tokens = tokens as u32;
-        assert_eq!(
-            self.groups.len(),
-            1,
-            "prequantized path requires a single linear group"
-        );
-        let group = &self.groups[0];
-        assert!(
-            group.uses_shared_act,
-            "prequantized path requires the group to bind the shared activation scratch"
-        );
-        group.record_with_activation(pass, tokens, false);
+        for group in &self.groups {
+            assert!(
+                group.uses_shared_act,
+                "prequantized path requires every group to bind the shared activation scratch"
+            );
+            group.record_with_activation(pass, tokens, false);
+        }
     }
 }

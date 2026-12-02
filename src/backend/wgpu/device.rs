@@ -106,6 +106,10 @@ pub(super) struct WgpuCore {
     pub(super) reduce_layout: BindGroupLayout,
     pub(super) reduce_pipeline: ComputePipeline,
     pub(super) split_k_scratch: Buffer,
+    /// 设备支持可移植的 subgroup 归约（Features::SUBGROUP + subgroup 尺寸在
+    /// 16..=64），且未被 HY_NO_SUBGROUP=1 关闭。控制 ops / decode / MMVQ shader
+    /// 的 subgroup 变体选择。
+    pub(super) subgroups: bool,
     pub(super) activation_layout: BindGroupLayout,
     pub(super) activation_pipelines: HashMap<QuantType, ComputePipeline>,
     pub(super) ops_layout: BindGroupLayout,
@@ -156,10 +160,22 @@ impl WgpuCore {
         let profile = std::env::var_os("HY_PROFILE").is_some();
         let no_gemm = std::env::var_os("HY_NO_GEMM").is_some();
         let no_splitk = std::env::var_os("HY_NO_SPLITK").is_some();
+        // 可移植 subgroup 归约探测： Features::SUBGROUP 且 subgroup 尺寸落在
+        // 16..=64（我们的 XOR 归约掩码最高到 16、slot 合并循环假设 num_sgs <=
+        // WG_SIZE/16）。wgpu 30 的 Limits 没有 min/max_subgroup_size 字段，尺寸
+        // 在 AdapterInfo 上；required_limits 无需额外字段。
+        let adapter_features = adapter.features();
+        let subgroups = std::env::var_os("HY_NO_SUBGROUP").is_none()
+            && adapter_features.contains(wgpu::Features::SUBGROUP)
+            && info.subgroup_min_size >= 16
+            && info.subgroup_max_size <= 64;
         let mut required_features = wgpu::Features::empty();
         if profile {
             required_features |=
                 wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+        }
+        if subgroups {
+            required_features |= wgpu::Features::SUBGROUP;
         }
         let adapter_limits = adapter.limits();
         let limits = wgpu::Limits {
@@ -224,7 +240,7 @@ impl WgpuCore {
                     &device,
                     &linear_pipeline_layout,
                     "hy-mt3-linear-pipeline",
-                    &wgpu_shader::shader_source(quant),
+                    &wgpu_shader::shader_source_for(quant, subgroups),
                     entry,
                 )
             } else {
@@ -356,7 +372,7 @@ impl WgpuCore {
                 &device,
                 &linear_pipeline_layout,
                 "hy-mt3-mmvq-q8-pipeline",
-                &wgpu_shader::mmvq_q8_shader_source(),
+                &wgpu_shader::mmvq_q8_shader_source_for(subgroups),
                 "linear_q8_mmvq",
             )
         } else {
@@ -367,7 +383,7 @@ impl WgpuCore {
                 &device,
                 &linear_pipeline_layout,
                 "hy-mt3-mmvq-q4k-pipeline",
-                &wgpu_shader::mmvq_q4k_shader_source(),
+                &wgpu_shader::mmvq_q4k_shader_source_for(subgroups),
                 "linear_q4k_mmvq",
             )
         } else {
@@ -378,7 +394,7 @@ impl WgpuCore {
                 &device,
                 &linear_pipeline_layout,
                 "hy-mt3-mmvq-q6k-pipeline",
-                &wgpu_shader::mmvq_q6k_shader_source(),
+                &wgpu_shader::mmvq_q6k_shader_source_for(subgroups),
                 "linear_q6k_mmvq",
             )
         } else {
@@ -389,7 +405,7 @@ impl WgpuCore {
                 &device,
                 &linear_pipeline_layout,
                 "hy-mt3-mmvq-iq2s-pipeline",
-                &wgpu_shader::mmvq_iq2s_shader_source(),
+                &wgpu_shader::mmvq_iq2s_shader_source_for(subgroups),
                 "linear_iq2s_mmvq",
             )
         } else {
@@ -400,7 +416,7 @@ impl WgpuCore {
                 &device,
                 &linear_pipeline_layout,
                 "hy-mt3-mmvq-iq3s-pipeline",
-                &wgpu_shader::mmvq_iq3s_shader_source(),
+                &wgpu_shader::mmvq_iq3s_shader_source_for(subgroups),
                 "linear_iq3s_mmvq",
             )
         } else {
@@ -489,7 +505,7 @@ impl WgpuCore {
             immediate_size: 0,
         });
         let ops_module =
-            create_shader_module(&device, "hy-mt3-ops-shader", &wgpu_ops::shader_source());
+            create_shader_module(&device, "hy-mt3-ops-shader", &wgpu_ops::shader_source_for(subgroups));
         let mut ops_pipelines = HashMap::new();
         for entry in [
             "rms_norm",
@@ -612,6 +628,7 @@ impl WgpuCore {
             reduce_layout,
             reduce_pipeline,
             split_k_scratch,
+            subgroups,
             activation_layout,
             activation_pipelines,
             ops_layout,
