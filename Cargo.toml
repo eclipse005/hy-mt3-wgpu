@@ -2,8 +2,10 @@
 name = "hy-mt3-wgpu"
 version = "0.1.3"
 edition = "2021"
-license = "MIT"
-description = "Pure-Rust CPU and wgpu inference for Hy-MT3 GGUF models"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/eclipse005/hy-mt3-wgpu"
+description = "Tencent Hy-MT3 translation on wgpu — cross-vendor GPU and SIMD CPU inference in Rust"
 
 [lib]
 name = "hy_mt3_wgpu"
