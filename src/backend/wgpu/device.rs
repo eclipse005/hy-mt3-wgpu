@@ -103,6 +103,13 @@ pub(super) struct WgpuCore {
     pub(super) gemm_q6k_pipeline: Option<ComputePipeline>,
     pub(super) gemm_iq2s_pipeline: Option<ComputePipeline>,
     pub(super) gemm_iq3s_pipeline: Option<ComputePipeline>,
+    /// 小批量多 token（MMVQ）pipeline：与 GEMM 同一 bind group layout，
+    /// 2..=MMVQ_MAX_TOKENS 个 token 或 GEMM 主块后的尾 token 用。
+    pub(super) mmvq_q8_pipeline: Option<ComputePipeline>,
+    pub(super) mmvq_q4k_pipeline: Option<ComputePipeline>,
+    pub(super) mmvq_q6k_pipeline: Option<ComputePipeline>,
+    pub(super) mmvq_iq2s_pipeline: Option<ComputePipeline>,
+    pub(super) mmvq_iq3s_pipeline: Option<ComputePipeline>,
     pub(super) reduce_layout: BindGroupLayout,
     pub(super) reduce_pipeline: ComputePipeline,
     pub(super) split_k_scratch: Buffer,
@@ -355,6 +362,62 @@ impl WgpuCore {
             None
         };
 
+        let mmvq_q8_pipeline = if dot_product {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-mmvq-q8-pipeline",
+                &wgpu_shader::mmvq_q8_shader_source(),
+                "linear_q8_mmvq",
+            )
+        } else {
+            None
+        };
+        let mmvq_q4k_pipeline = if q4k_dp4a {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-mmvq-q4k-pipeline",
+                &wgpu_shader::mmvq_q4k_shader_source(),
+                "linear_q4k_mmvq",
+            )
+        } else {
+            None
+        };
+        let mmvq_q6k_pipeline = if q6k_dp4a {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-mmvq-q6k-pipeline",
+                &wgpu_shader::mmvq_q6k_shader_source(),
+                "linear_q6k_mmvq",
+            )
+        } else {
+            None
+        };
+        let mmvq_iq2s_pipeline = if iq2s_dp4a {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-mmvq-iq2s-pipeline",
+                &wgpu_shader::mmvq_iq2s_shader_source(),
+                "linear_iq2s_mmvq",
+            )
+        } else {
+            None
+        };
+        let mmvq_iq3s_pipeline = if iq3s_dp4a {
+            try_pipeline(
+                &device,
+                &linear_pipeline_layout,
+                "hy-mt3-mmvq-iq3s-pipeline",
+                &wgpu_shader::mmvq_iq3s_shader_source(),
+                "linear_iq3s_mmvq",
+            )
+        } else {
+            None
+        };
+
         let reduce_layout = storage_layout(&device, "hy-mt3-reduce-layout", 3, &[2]);
         let reduce_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("hy-mt3-reduce-pipeline-layout"),
@@ -549,6 +612,11 @@ impl WgpuCore {
             gemm_q6k_pipeline,
             gemm_iq2s_pipeline,
             gemm_iq3s_pipeline,
+            mmvq_q8_pipeline,
+            mmvq_q4k_pipeline,
+            mmvq_q6k_pipeline,
+            mmvq_iq2s_pipeline,
+            mmvq_iq3s_pipeline,
             reduce_layout,
             reduce_pipeline,
             split_k_scratch,

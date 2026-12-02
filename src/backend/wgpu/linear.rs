@@ -12,7 +12,8 @@ use wgpu::{
 use super::device::{storage_buffer, WgpuCore};
 use super::tiles::{
     DECODE_ROWS_PER_WG, GEMM_K_ROWS, GEMM_K_TOKENS, GEMM_MIN_TOKENS, GEMM_ROWS, GEMM_TOKENS,
-    GEMM_WIDE_ROWS, MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MIN_WORKGROUPS, TARGET_SPLIT_K_WGS,
+    GEMM_WIDE_ROWS, MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MIN_WORKGROUPS, MMVQ_MAX_TOKENS,
+    MMVQ_TOKENS, TARGET_SPLIT_K_WGS,
 };
 use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
@@ -59,7 +60,7 @@ struct LinearParams {
     scales_stride: u32,
     split_k: u32,
     split_plane: u32,
-    pad0: u32,
+    tok_offset: u32,
     pad1: u32,
 }
 
@@ -90,6 +91,12 @@ struct GpuChunk {
     quant: QuantType,
     params: Buffer,
     params_data: LinearParams,
+    /// MMVQ 尾块的独立 params buffer：queue.write_buffer 在整个 pass 提交前执行，
+    /// 同一 pass 里先 GEMM（写 params）再 MMVQ（写同一 params）会让 GEMM 读到
+    /// 尾块的 tok_offset——主块与尾块必须各用一份 uniform。
+    tail_params: Buffer,
+    /// 与 bind_group 相同的 bindings 1..5，仅 binding 0 指向 tail_params。
+    tail_bind_group: BindGroup,
     weight: Buffer,
     weight_scale: Buffer,
     bind_group: BindGroup,
@@ -491,7 +498,7 @@ impl LinearGroup {
                 scales_stride: scales_stride as u32,
                 split_k: 1,
                 split_plane: 0,
-                pad0: 0,
+                tok_offset: 0,
                 pad1: 0,
             };
             let params = core.device.create_buffer(&BufferDescriptor {
@@ -502,6 +509,44 @@ impl LinearGroup {
             });
             core.queue
                 .write_buffer(&params, 0, bytemuck::bytes_of(&params_data));
+            let tail_params = core.device.create_buffer(&BufferDescriptor {
+                label: Some("hy-mt3-linear-tail-params"),
+                size: std::mem::size_of::<LinearParams>() as u64,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            core.queue
+                .write_buffer(&tail_params, 0, bytemuck::bytes_of(&params_data));
+            let tail_bind_group = core.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("hy-mt3-linear-tail-bind-group"),
+                layout: &core.linear_layout,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: tail_params.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: activation.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: weight.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: output.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 4,
+                        resource: core.tables.as_entire_binding(),
+                    },
+                    BindGroupEntry {
+                        binding: 5,
+                        resource: weight_scale.as_entire_binding(),
+                    },
+                ],
+            });
             let bind_group = core.device.create_bind_group(&BindGroupDescriptor {
                 label: Some("hy-mt3-linear-bind-group"),
                 layout: &core.linear_layout,
@@ -572,6 +617,8 @@ impl LinearGroup {
                 quant,
                 params,
                 params_data,
+                tail_params,
+                tail_bind_group,
                 weight,
                 weight_scale,
                 bind_group,
@@ -623,159 +670,288 @@ impl LinearGroup {
         })
     }
 
+    /// 该量化类型对应的 MMVQ pipeline（构建时已按各格式的 dp4a 探测结果门控，
+    /// 非 dp4a 量化 / 探测失败返回 None，调用方回退 decode kernel）。
+    fn mmvq_pipeline(&self) -> Option<&ComputePipeline> {
+        match self.quant {
+            QuantType::Q8_0 => self.core.mmvq_q8_pipeline.as_ref(),
+            QuantType::Q4_K => self.core.mmvq_q4k_pipeline.as_ref(),
+            QuantType::Q6_K => self.core.mmvq_q6k_pipeline.as_ref(),
+            QuantType::IQ2_S => self.core.mmvq_iq2s_pipeline.as_ref(),
+            QuantType::IQ3_S => self.core.mmvq_iq3s_pipeline.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// 该量化类型对应的主 GEMM pipeline（判定 has_gemm 用）。
+    fn gemm_pipeline(&self) -> Option<&ComputePipeline> {
+        match self.quant {
+            QuantType::Q8_0 => self.core.gemm_pipeline.as_ref(),
+            QuantType::Q4_K => self.core.gemm_q4k_pipeline.as_ref(),
+            QuantType::Q6_K => self.core.gemm_q6k_pipeline.as_ref(),
+            QuantType::IQ2_S => self.core.gemm_iq2s_pipeline.as_ref(),
+            QuantType::IQ3_S => self.core.gemm_iq3s_pipeline.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// MMVQ dispatch：写 params（tokens/tok_offset/split 字段）后按 8 行 x
+    /// 8-token tile 发射。`params_buf`/`bind_group` 由调用方选择——同一 pass 里
+    /// GEMM 主块用 chunk.params、MMVQ 尾块必须用 chunk.tail_params（见 GpuChunk 注释）。
+    #[expect(clippy::too_many_arguments)]
+    fn dispatch_mmvq(
+        &self,
+        pass: &mut ComputePass<'_>,
+        params_buf: &Buffer,
+        bind_group: &BindGroup,
+        mut params: LinearParams,
+        rows: u32,
+        tok_offset: u32,
+        tokens: u32,
+    ) {
+        let pipeline = self.mmvq_pipeline().expect("mmvq pipeline");
+        params.tokens = tokens;
+        params.tok_offset = tok_offset;
+        params.split_k = 1;
+        params.split_plane = 0;
+        self.core
+            .queue
+            .write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.set_pipeline(pipeline);
+        pass.dispatch_workgroups(
+            rows.div_ceil(DECODE_ROWS_PER_WG),
+            (tokens - tok_offset).div_ceil(MMVQ_TOKENS),
+            1,
+        );
+    }
+
+    /// 1-token decode / 回退路径（与改造前语义一致：tok_offset=0、无 Split-K）。
+    fn dispatch_decode(&self, pass: &mut ComputePass<'_>, chunk: &GpuChunk, tokens: u32) {
+        let rows = chunk.rows as u32;
+        let mut params = chunk.params_data;
+        params.tokens = tokens;
+        params.tok_offset = 0;
+        params.split_k = 1;
+        params.split_plane = 0;
+        self.core
+            .queue
+            .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
+        pass.set_bind_group(0, &chunk.bind_group, &[]);
+        pass.set_pipeline(
+            self.core
+                .linear_pipelines
+                .get(&chunk.quant)
+                .expect("linear pipeline"),
+        );
+        let groups = if chunk.quant == QuantType::Q8_0
+            || (chunk.quant == QuantType::Q4_K && self.core.q4k_dp4a)
+            || (chunk.quant == QuantType::Q6_K && self.core.q6k_dp4a)
+            || (chunk.quant == QuantType::IQ2_S && self.core.iq2s_dp4a)
+            || (chunk.quant == QuantType::IQ3_S && self.core.iq3s_dp4a)
+        {
+            rows.div_ceil(DECODE_ROWS_PER_WG)
+        } else {
+            rows
+        };
+        pass.dispatch_workgroups(groups, tokens, 1);
+    }
+
+    /// 主 GEMM dispatch（tile 选择 + Split-K 决策），token 数由调用方决定：整段
+    /// prefill 或去掉 MMVQ 尾块后的主块（Split-K 逻辑按传入的 token 数评估）。
+    /// 调用方保证 pipeline 已建出且 tokens >= GEMM_MIN_TOKENS。
+    fn dispatch_gemm_tokens(
+        &self,
+        pass: &mut ComputePass<'_>,
+        chunk: &GpuChunk,
+        tokens: u32,
+    ) {
+        let rows = chunk.rows as u32;
+        let mut params = chunk.params_data;
+        params.tokens = tokens;
+        params.tok_offset = 0;
+        let allow_split_k =
+            tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
+        if self.quant == QuantType::Q8_0 {
+            let pairs = (chunk.params_data.cols / 32).div_ceil(2);
+            let max_sk = (pairs / MIN_PAIRS_PER_SPLIT).clamp(1, MAX_SPLIT_K);
+            let can_split = allow_split_k
+                && chunk.split_bind_group.is_some()
+                && self.split_reduce.is_some()
+                && max_sk > 1;
+            // Q8_0 也换到 BT=64 tile：行块分界与 K 量化一致——大行块（gate_up）
+            // 走 wide 128 行 tile；中/小行块优先 narrow + Split-K（narrow 的
+            // workgroup 数是 wide 的 2 倍，同样的权重流量下并发更高，wide+Split-K
+            // 被 narrow+Split-K 支配）。
+            let use_wide = self.core.gemm_wide_pipeline.is_some();
+            let wide_base = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_K_TOKENS);
+            let narrow_base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_K_TOKENS);
+
+            let (pipeline, row_tile, token_tile, split_k) =
+                if use_wide && wide_base >= TARGET_SPLIT_K_WGS {
+                    (
+                        self.core.gemm_wide_pipeline.as_ref().expect("wide pipeline"),
+                        GEMM_WIDE_ROWS,
+                        GEMM_K_TOKENS,
+                        1u32,
+                    )
+                } else if can_split {
+                    let sk = TARGET_SPLIT_K_WGS.div_ceil(narrow_base).clamp(1, max_sk);
+                    (
+                        self.core.gemm_pipeline.as_ref().expect("q8 gemm pipeline"),
+                        GEMM_ROWS,
+                        GEMM_K_TOKENS,
+                        sk,
+                    )
+                } else if use_wide && wide_base >= MIN_WORKGROUPS {
+                    (
+                        self.core.gemm_wide_pipeline.as_ref().expect("wide pipeline"),
+                        GEMM_WIDE_ROWS,
+                        GEMM_K_TOKENS,
+                        1u32,
+                    )
+                } else {
+                    (
+                        self.core.gemm_pipeline.as_ref().expect("q8 gemm pipeline"),
+                        GEMM_ROWS,
+                        GEMM_K_TOKENS,
+                        1u32,
+                    )
+                };
+
+            self.dispatch_gemm(
+                pass,
+                chunk,
+                &mut params,
+                pipeline,
+                row_tile,
+                token_tile,
+                tokens,
+                rows,
+                split_k,
+            );
+        } else {
+            let sbs = chunk.params_data.cols / 256;
+            let max_sk = (sbs / 4).clamp(1, MAX_SPLIT_K);
+            let can_split = allow_split_k
+                && chunk.split_bind_group.is_some()
+                && self.split_reduce.is_some()
+                && max_sk > 1;
+            // 四种 K 量化现在共用 BM=64 x BT=64 的协同装填 kernel。
+            let (row_tile, token_tile) = (GEMM_K_ROWS, GEMM_K_TOKENS);
+            let base = rows.div_ceil(row_tile) * tokens.div_ceil(token_tile);
+            let split_k = if can_split && base < TARGET_SPLIT_K_WGS {
+                TARGET_SPLIT_K_WGS.div_ceil(base).clamp(1, max_sk)
+            } else {
+                1u32
+            };
+            let pipeline = match self.quant {
+                QuantType::Q4_K => self
+                    .core
+                    .gemm_q4k_pipeline
+                    .as_ref()
+                    .expect("q4k gemm pipeline"),
+                QuantType::Q6_K => self
+                    .core
+                    .gemm_q6k_pipeline
+                    .as_ref()
+                    .expect("q6k gemm pipeline"),
+                QuantType::IQ2_S => self
+                    .core
+                    .gemm_iq2s_pipeline
+                    .as_ref()
+                    .expect("iq2s gemm pipeline"),
+                QuantType::IQ3_S => self
+                    .core
+                    .gemm_iq3s_pipeline
+                    .as_ref()
+                    .expect("iq3s gemm pipeline"),
+                _ => unreachable!("dispatch_gemm_tokens requires a dp4a quant"),
+            };
+            self.dispatch_gemm(
+                pass,
+                chunk,
+                &mut params,
+                pipeline,
+                row_tile,
+                token_tile,
+                tokens,
+                rows,
+                split_k,
+            );
+        }
+    }
+
     fn record(&self, pass: &mut ComputePass<'_>, tokens: u32) {
         pass.set_pipeline(&self.activation_pipeline);
         pass.set_bind_group(0, &self.activation_bind_group, &[]);
         pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
 
         let no_gemm = std::env::var_os("HY_NO_GEMM").is_some();
-        let k_gemm_tokens = tokens >= GEMM_MIN_TOKENS;
-        let q8_gemm = k_gemm_tokens
-            && self.quant == QuantType::Q8_0
-            && self.core.gemm_pipeline.is_some()
-            && !no_gemm;
-        let q4k_gemm = k_gemm_tokens
-            && self.quant == QuantType::Q4_K
-            && self.core.gemm_q4k_pipeline.is_some()
-            && !no_gemm;
-        let q6k_gemm = k_gemm_tokens
-            && self.quant == QuantType::Q6_K
-            && self.core.gemm_q6k_pipeline.is_some()
-            && !no_gemm;
-        let iq2s_gemm = k_gemm_tokens
-            && self.quant == QuantType::IQ2_S
-            && self.core.gemm_iq2s_pipeline.is_some()
-            && !no_gemm;
-        let iq3s_gemm = k_gemm_tokens
-            && self.quant == QuantType::IQ3_S
-            && self.core.gemm_iq3s_pipeline.is_some()
-            && !no_gemm;
-        let allow_split_k = tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
+        let mmvq = if no_gemm { None } else { self.mmvq_pipeline() };
+        let gemm = if no_gemm { None } else { self.gemm_pipeline() };
 
         for chunk in &self.chunks {
             let rows = chunk.rows as u32;
-            let mut params = chunk.params_data;
-            params.tokens = tokens;
-
-            if q8_gemm {
-                let pairs = (chunk.params_data.cols / 32).div_ceil(2);
-                let max_sk = (pairs / MIN_PAIRS_PER_SPLIT).clamp(1, MAX_SPLIT_K);
-                let can_split = allow_split_k
-                    && chunk.split_bind_group.is_some()
-                    && self.split_reduce.is_some()
-                    && max_sk > 1;
-                // Q8_0 也换到 BT=64 tile：行块分界与 K 量化一致——大行块（gate_up）
-                // 走 wide 128 行 tile；中/小行块优先 narrow + Split-K（narrow 的
-                // workgroup 数是 wide 的 2 倍，同样的权重流量下并发更高，wide+Split-K
-                // 被 narrow+Split-K 支配）。
-                let use_wide = self.core.gemm_wide_pipeline.is_some();
-                let wide_base = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_K_TOKENS);
-                let narrow_base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_K_TOKENS);
-
-                let (pipeline, row_tile, token_tile, split_k) =
-                    if use_wide && wide_base >= TARGET_SPLIT_K_WGS {
-                        (
-                            &self.core.gemm_wide_pipeline,
-                            GEMM_WIDE_ROWS,
-                            GEMM_K_TOKENS,
-                            1u32,
-                        )
-                    } else if can_split {
-                        let sk = TARGET_SPLIT_K_WGS.div_ceil(narrow_base).clamp(1, max_sk);
-                        (&self.core.gemm_pipeline, GEMM_ROWS, GEMM_K_TOKENS, sk)
-                    } else if use_wide && wide_base >= MIN_WORKGROUPS {
-                        (
-                            &self.core.gemm_wide_pipeline,
-                            GEMM_WIDE_ROWS,
-                            GEMM_K_TOKENS,
-                            1u32,
-                        )
-                    } else {
-                        (&self.core.gemm_pipeline, GEMM_ROWS, GEMM_K_TOKENS, 1u32)
-                    };
-
-                self.dispatch_gemm(
-                    pass,
-                    chunk,
-                    &mut params,
-                    pipeline.as_ref().expect("q8 gemm pipeline"),
-                    row_tile,
-                    token_tile,
-                    tokens,
-                    rows,
-                    split_k,
-                );
-            } else if q4k_gemm || q6k_gemm || iq2s_gemm || iq3s_gemm {
-                let sbs = chunk.params_data.cols / 256;
-                let max_sk = (sbs / 4).clamp(1, MAX_SPLIT_K);
-                let can_split = allow_split_k
-                    && chunk.split_bind_group.is_some()
-                    && self.split_reduce.is_some()
-                    && max_sk > 1;
-                // 四种 K 量化现在共用 BM=64 x BT=64 的协同装填 kernel。
-                let (row_tile, token_tile) = (GEMM_K_ROWS, GEMM_K_TOKENS);
-                let base = rows.div_ceil(row_tile) * tokens.div_ceil(token_tile);
-                let split_k = if can_split && base < TARGET_SPLIT_K_WGS {
-                    TARGET_SPLIT_K_WGS.div_ceil(base).clamp(1, max_sk)
+            let params = chunk.params_data;
+            if tokens == 1 || no_gemm || (gemm.is_none() && mmvq.is_none()) {
+                // 1-token decode / 回退路径（HY_NO_GEMM=1 也固定走这里）。
+                self.dispatch_decode(pass, chunk, tokens);
+            } else if tokens <= MMVQ_MAX_TOKENS {
+                if mmvq.is_some() {
+                    // 小 prompt 整段走 MMVQ：权重只读一遍，group.y 天然支持
+                    // 最多 2 个 8-token tile（如 11 = 8 + 3）。
+                    self.dispatch_mmvq(
+                        pass,
+                        &chunk.params,
+                        &chunk.bind_group,
+                        params,
+                        rows,
+                        0,
+                        tokens,
+                    );
+                } else if gemm.is_some() && tokens >= GEMM_MIN_TOKENS {
+                    self.dispatch_gemm_tokens(pass, chunk, tokens);
                 } else {
-                    1u32
-                };
-                let pipeline = if q4k_gemm {
-                    self.core
-                        .gemm_q4k_pipeline
-                        .as_ref()
-                        .expect("q4k gemm pipeline")
-                } else if q6k_gemm {
-                    self.core
-                        .gemm_q6k_pipeline
-                        .as_ref()
-                        .expect("q6k gemm pipeline")
-                } else if iq2s_gemm {
-                    self.core
-                        .gemm_iq2s_pipeline
-                        .as_ref()
-                        .expect("iq2s gemm pipeline")
+                    self.dispatch_decode(pass, chunk, tokens);
+                }
+            } else if gemm.is_some() {
+                let rem = tokens % GEMM_K_TOKENS;
+                if rem > 0 && rem <= MMVQ_MAX_TOKENS && mmvq.is_some() {
+                    // 尾拆分：主块是 64 的精确倍数，走 GEMM（Split-K 按主块
+                    // token 数评估）；尾块用独立的 tail_params / tail_bind_group
+                    // 写 MMVQ——同一 pass 内两次写同一 params 会被后一次
+                    // write_buffer 覆盖（write_buffer 先于整个 pass 执行）。
+                    let main_tokens = tokens - rem;
+                    self.dispatch_gemm_tokens(pass, chunk, main_tokens);
+                    self.dispatch_mmvq(
+                        pass,
+                        &chunk.tail_params,
+                        &chunk.tail_bind_group,
+                        params,
+                        rows,
+                        main_tokens,
+                        tokens,
+                    );
                 } else {
-                    self.core
-                        .gemm_iq3s_pipeline
-                        .as_ref()
-                        .expect("iq3s gemm pipeline")
-                };
-                self.dispatch_gemm(
+                    // 尾块太小不值得 MMVQ（>16 个尾 token）或 MMVQ 不可用：
+                    // 整段一次 GEMM（无效 token 列照样参与计算但省去二次 dispatch）。
+                    self.dispatch_gemm_tokens(pass, chunk, tokens);
+                }
+            } else if mmvq.is_some() {
+                // GEMM pipeline 缺失但 MMVQ 可用的罕见回退：MMVQ 的 group.y
+                // 天然支持任意 token 数，单次 dispatch 覆盖整段。
+                self.dispatch_mmvq(
                     pass,
-                    chunk,
-                    &mut params,
-                    pipeline,
-                    row_tile,
-                    token_tile,
-                    tokens,
+                    &chunk.params,
+                    &chunk.bind_group,
+                    params,
                     rows,
-                    split_k,
+                    0,
+                    tokens,
                 );
             } else {
-                params.split_k = 1;
-                params.split_plane = 0;
-                self.core
-                    .queue
-                    .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
-                pass.set_bind_group(0, &chunk.bind_group, &[]);
-                pass.set_pipeline(
-                    self.core
-                        .linear_pipelines
-                        .get(&chunk.quant)
-                        .expect("linear pipeline"),
-                );
-                let groups = if chunk.quant == QuantType::Q8_0
-                    || (chunk.quant == QuantType::Q4_K && self.core.q4k_dp4a)
-                    || (chunk.quant == QuantType::Q6_K && self.core.q6k_dp4a)
-                    || (chunk.quant == QuantType::IQ2_S && self.core.iq2s_dp4a)
-                    || (chunk.quant == QuantType::IQ3_S && self.core.iq3s_dp4a)
-                {
-                    rows.div_ceil(DECODE_ROWS_PER_WG)
-                } else {
-                    rows
-                };
-                pass.dispatch_workgroups(groups, tokens, 1);
+                self.dispatch_decode(pass, chunk, tokens);
             }
         }
     }

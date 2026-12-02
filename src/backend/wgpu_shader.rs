@@ -24,7 +24,7 @@ const Q8_COMMON: &str = r#"    struct Params {
         scales_stride: u32,
         split_k: u32,
         split_plane: u32,
-        pad0: u32,
+        tok_offset: u32,
         pad1: u32,
     };
 
@@ -1654,6 +1654,435 @@ pub fn gemm_iq2s_shader_source() -> String {
     }
     s.push_str("    }\n");
     s
+}
+
+/// MMVQ 每 token 累加段的 codegen：t=0 无条件累加（tok_count >= 1 恒成立），
+/// t>=1 用 workgroup-uniform 的 `if (tok_count > t)` 守卫。累加器是显式标量
+/// 寄存器 a0..a7——不用运行时下标的数组，寄存器分配保持编译期可见，GPU
+/// 编译器不会把 accumulator 溢出到 local memory。
+fn push_mmvq_token_accum(s: &mut String, body: impl Fn(&mut String, u32)) {
+    body(s, 0);
+    for t in 1..8u32 {
+        writeln!(s, "            if (tok_count > {t}u) {{").unwrap();
+        body(s, t);
+        writeln!(s, "            }}").unwrap();
+    }
+}
+
+/// MMVQ 的行内归约与写回：每行 32 个 lane 各持有 8 个 token 的部分和
+/// （标量寄存器 a0..a7），分两个 pass、每次 4 个 token 打包成 vec4<f32> 做
+/// 树形归约（stride 16 -> 1，只有前 stride 个 lane 参与写），最后由 lane 0
+/// 按 tok_count 把各 token 的和写到 output[row_offset + tok * out_stride + row]。
+/// pass 2 由 workgroup-uniform 的 tok_count 门控（barrier 安全），开头的
+/// barrier 保证 pass 1 对 partial_v4 的读全部完成后才覆写。
+fn push_mmvq_reduce_and_store(s: &mut String) {
+    s.push_str(
+        r#"        partial_v4[lid] = vec4<f32>(a0, a1, a2, a3);
+        workgroupBarrier();
+        for (var stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { partial_v4[lid] += partial_v4[lid + stride]; }
+            workgroupBarrier();
+        }
+        if (valid && lane == 0u) {
+            let dst = tok_start * params.out_stride + params.row_offset + row;
+            output[dst] = bitcast<u32>(partial_v4[lid].x);
+            if (tok_count > 1u) { output[dst + params.out_stride] = bitcast<u32>(partial_v4[lid].y); }
+            if (tok_count > 2u) { output[dst + params.out_stride * 2u] = bitcast<u32>(partial_v4[lid].z); }
+            if (tok_count > 3u) { output[dst + params.out_stride * 3u] = bitcast<u32>(partial_v4[lid].w); }
+        }
+        // pass 2：token 4..8。tok_count 是 workgroup-uniform，这里的 barrier 同样安全。
+        if (tok_count > 4u) {
+            workgroupBarrier();
+            partial_v4[lid] = vec4<f32>(a4, a5, a6, a7);
+            workgroupBarrier();
+            for (var stride = 16u; stride > 0u; stride >>= 1u) {
+                if (lane < stride) { partial_v4[lid] += partial_v4[lid + stride]; }
+                workgroupBarrier();
+            }
+            if (valid && lane == 0u) {
+                let dst = (tok_start + 4u) * params.out_stride + params.row_offset + row;
+                output[dst] = bitcast<u32>(partial_v4[lid].x);
+                if (tok_count > 5u) { output[dst + params.out_stride] = bitcast<u32>(partial_v4[lid].y); }
+                if (tok_count > 6u) { output[dst + params.out_stride * 2u] = bitcast<u32>(partial_v4[lid].z); }
+                if (tok_count > 7u) { output[dst + params.out_stride * 3u] = bitcast<u32>(partial_v4[lid].w); }
+            }
+        }
+"#,
+    );
+}
+
+/// MMVQ（多 token 小批量）kernel 的公共骨架：256 线程 = 8 行 x 32 lane，
+/// group.y 每 workgroup 最多处理 MMVQ_BT=8 个 token（tok_offset 起算）。K 维按
+/// tile 协同装填进 x_smem 之后，权重每 tile 只解包一遍，逐 token 累加进标量
+/// 寄存器 a0..a7——同样的权重块对最多 8 个 token 只读一遍，而 decode kernel
+/// 要按 token 读 rem 遍。`total`/`tile`/`unit`：K 维总量 / tile 步长 / 每单元
+/// vec4 数的表达式；`header` 是常量与 workgroup 内存声明，`prologue` 是
+/// 循环不变的 let，`compute` 是装填 barrier 之后的权重解包 + token 累加段。
+/// 共享内存全部低于 16 KiB（WebGPU 最小保证），任何 GPU 都能建出 pipeline。
+fn mmvq_shader_source(
+    entry: &str,
+    header: &str,
+    prologue: &str,
+    compute: &str,
+    total: &str,
+    tile: &str,
+    unit: &str,
+    units: &str,
+) -> String {
+    let mut s = String::with_capacity(10240);
+    s.push_str(Q8_COMMON);
+    s.push_str(&format!(
+        r#"
+{header}
+
+    @compute @workgroup_size(256, 1, 1)
+    fn {entry}(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {{
+        let row_in_wg = lid / LANES_PER_ROW;
+        let lane = lid % LANES_PER_ROW;
+        let row = group.x * ROWS_PER_WG + row_in_wg;
+        let valid = row < params.rows;
+        // tok_start / tok_count 是 workgroup-uniform：这里的 early return 与
+        // 后续全部 barrier 都在统一控制流里。
+        let tok_start = params.tok_offset + group.y * MMVQ_BT;
+        if (tok_start >= params.tokens) {{ return; }}
+        let tok_count = min(MMVQ_BT, params.tokens - tok_start);
+        let act_vec4_stride = params.act_stride / 4u;
+
+{prologue}
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        var a3 = 0.0;
+        var a4 = 0.0;
+        var a5 = 0.0;
+        var a6 = 0.0;
+        var a7 = 0.0;
+        for (var tile_start = 0u; tile_start < {total}; tile_start += {tile}) {{
+            let {units} = min({tile}, {total} - tile_start);
+            let tile_vec4 = {units} * {unit};
+            let total_x = tok_count * tile_vec4;
+            for (var idx = lid; idx < total_x; idx += 256u) {{
+                let lt = idx / tile_vec4;
+                let off = idx % tile_vec4;
+                x_smem[lt * tile_vec4 + off] = input[(tok_start + lt) * act_vec4_stride + tile_start * {unit} + off];
+            }}
+            workgroupBarrier();
+{compute}
+            workgroupBarrier();
+        }}
+
+"#,
+    ));
+    push_mmvq_reduce_and_store(&mut s);
+    s.push_str("    }\n");
+    s
+}
+
+/// MMVQ 公共头：共享内存预算（含 Q8_COMMON 的 partial 1 KiB）——
+/// Q8_0：384 x 16 B x_smem + 4 KiB partial_v4 + 1 KiB = 11.0 KiB；
+/// K/IQ：608 x 16 B x_smem + 4 KiB partial_v4 + 1 KiB = 14.5 KiB。
+const MMVQ_HEAD: &str = r#"    const ROWS_PER_WG: u32 = 8u;
+    const LANES_PER_ROW: u32 = 32u;
+    const MMVQ_BT: u32 = 8u;"#;
+
+fn mmvq_q8_compute() -> String {
+    let mut c = String::new();
+    c.push_str(
+        r#"            if (valid && blk_slot < tile_blocks) {
+                let global_blk = tile_start + blk_slot;
+                let pair = global_blk >> 1u;
+                let hi = global_blk & 1u;
+                let s = unpack2x16float(weight_scale[scale_row + pair]);
+                let d_w = select(s.x, s.y, hi == 1u);
+                let w = weight[qs_row + hi * (num_pairs * 2u) + pair * 2u + word_half];
+"#,
+    );
+    push_mmvq_token_accum(&mut c, |c, t| {
+        writeln!(
+            c,
+            "                let xb = {t}u * tile_vec4 + blk_slot * ACT_VEC4_PER_BLOCK;
+                a{t} += f32(dot4(w, x_smem[xb + 1u + word_half])) * (d_w * bitcast<f32>(x_smem[xb].x));"
+        )
+        .unwrap();
+    });
+    c.push_str("            }\n");
+    c
+}
+
+/// Q8_0 MMVQ：每 lane 负责 1 个 32-权重 block 的半个 vec4（16 权重），
+/// 32 lane 一轮摊 16 个 block（TILE_BLOCKS=16），权重与 scale 每 tile 只读一遍。
+pub fn mmvq_q8_shader_source() -> String {
+    mmvq_shader_source(
+        "linear_q8_mmvq",
+        &format!(
+            "{MMVQ_HEAD}\n    const TILE_BLOCKS: u32 = 16u;\n    var<workgroup> x_smem: array<vec4<u32>, 384>;\n    var<workgroup> partial_v4: array<vec4<f32>, 256>;"
+        ),
+        r#"        let total_blocks = params.cols / 32u;
+        let num_pairs = (total_blocks + 1u) / 2u;
+        let blk_slot = lane >> 1u;
+        let word_half = lane & 1u;
+        let qs_row = row * (num_pairs * 4u);
+        let scale_row = row * params.scales_stride;"#,
+        &mmvq_q8_compute(),
+        "total_blocks",
+        "TILE_BLOCKS",
+        "ACT_VEC4_PER_BLOCK",
+        "tile_blocks",
+    )
+}
+
+fn mmvq_q4k_compute() -> String {
+    let mut c = String::new();
+    c.push_str(
+        r#"            if (valid && sb_slot < tile_sbs) {
+                let sb = tile_start + sb_slot;
+                let sc_base = sc_row + sb * 4u;
+                let dm = unpack2x16float(weight_scale[sc_base]);
+                let s0 = weight_scale[sc_base + 1u];
+                let s1 = weight_scale[sc_base + 2u];
+                let s2 = weight_scale[sc_base + 3u];
+                let sc_lo_w = s0 & 0x3f3f3f3fu;
+                let m_lo_w = s1 & 0x3f3f3f3fu;
+                let sc_hi_w = (s2 & 0x0f0f0f0fu) | ((s0 >> 2u) & 0x30303030u);
+                let m_hi_w = ((s2 >> 4u) & 0x0f0f0f0fu) | ((s1 >> 2u) & 0x30303030u);
+                let sc_w = select(sc_lo_w, sc_hi_w, gp >= 2u);
+                let m_w = select(m_lo_w, m_hi_w, gp >= 2u);
+                let sh = (gp & 1u) * 16u;
+                let sc0 = i32((sc_w >> sh) & 0xffu);
+                let sc1 = i32((sc_w >> (sh + 8u)) & 0xffu);
+                let m0 = i32((m_w >> sh) & 0xffu);
+                let m1 = i32((m_w >> (sh + 8u)) & 0xffu);
+                let w = weight[qs_row + sb * 8u + v4_slot];
+                let w_lo = w & mask_lo;
+                let w_hi = (w >> shift4) & mask_lo;
+"#,
+    );
+    push_mmvq_token_accum(&mut c, |c, t| {
+        writeln!(
+            c,
+            r#"                let ab = {t}u * tile_vec4 + sb_slot * Q4K_ACT_VEC4;
+                let d_x = bitcast<f32>(x_smem[ab].x);
+                let x_lo = x_smem[ab + 3u + sub_lo * 2u + half_in_gp];
+                let x_hi = x_smem[ab + 3u + sub_hi * 2u + half_in_gp];
+                a{t} += f32(dot4(w_lo, x_lo) * sc0 + dot4(w_hi, x_hi) * sc1) * (dm.x * d_x);
+                if (half_in_gp == 0u) {{
+                    let bvec = x_smem[ab + 1u + (gp >> 1u)];
+                    let bsum0 = bitcast<i32>(select(bvec.x, bvec.z, (gp & 1u) != 0u));
+                    let bsum1 = bitcast<i32>(select(bvec.y, bvec.w, (gp & 1u) != 0u));
+                    a{t} -= f32(bsum0 * m0 + bsum1 * m1) * (dm.y * d_x);
+                }}"#
+        )
+        .unwrap();
+    });
+    c.push_str("            }\n");
+    c
+}
+
+/// Q4_K MMVQ：8 lane 摊 1 个 128B super-block（每 lane 1 个 32-权重子块的
+/// nibble 流），TILE_SB=4 个 super-block 一轮，scale/min/q 每 tile 只解包一遍。
+pub fn mmvq_q4k_shader_source() -> String {
+    mmvq_shader_source(
+        "linear_q4k_mmvq",
+        &format!(
+            "{MMVQ_HEAD}\n    const Q4K_ACT_VEC4: u32 = 19u;\n    const TILE_SB: u32 = 4u;\n    var<workgroup> x_smem: array<vec4<u32>, 608>;\n    var<workgroup> partial_v4: array<vec4<f32>, 256>;"
+        ),
+        r#"        let total_sbs = params.cols / 256u;
+        let sb_slot = lane >> 3u;
+        let v4_slot = lane & 7u;
+        let gp = v4_slot >> 1u;
+        let half_in_gp = v4_slot & 1u;
+        let sub_lo = gp * 2u;
+        let sub_hi = sub_lo + 1u;
+        let qs_row = row * (total_sbs * 8u);
+        let sc_row = row * params.scales_stride;
+        let mask_lo = vec4<u32>(0x0f0f0f0fu);
+        let shift4 = vec4<u32>(4u);"#,
+        &mmvq_q4k_compute(),
+        "total_sbs",
+        "TILE_SB",
+        "Q4K_ACT_VEC4",
+        "tile_sbs",
+    )
+}
+
+fn mmvq_q6k_compute() -> String {
+    let mut c = String::new();
+    c.push_str(
+        r#"            if (valid && sb_slot < tile_sbs) {
+                let sb = tile_start + sb_slot;
+                let sc_base = sc_row + sb * 5u;
+                let d_w = unpack2x16float(weight_scale[sc_base]).x;
+                let sc_w = weight_scale[sc_base + 1u + (g >> 1u)];
+                let sh = (g & 1u) * 16u;
+                let sc0 = extractBits(bitcast<i32>(sc_w), sh, 8u);
+                let sc1 = extractBits(bitcast<i32>(sc_w), sh + 8u, 8u);
+                let w_sb = qs_row + sb * 16u;
+                let u_lo = weight[w_sb + g * 2u];
+                let u_hi = weight[w_sb + g * 2u + 1u];
+"#,
+    );
+    push_mmvq_token_accum(&mut c, |c, t| {
+        writeln!(
+            c,
+            r#"                let ab = {t}u * tile_vec4 + sb_slot * Q6K_ACT_VEC4;
+                let d_x = bitcast<f32>(x_smem[ab].x);
+                let bvec = x_smem[ab + 1u + (g >> 2u)];
+                let bw = select(select(bvec.x, bvec.y, odd_g), select(bvec.z, bvec.w, odd_g), (g & 2u) != 0u);
+                let b0 = unpack_i16_lo(bw);
+                let b1 = unpack_i16_hi(bw);
+                let x_lo = x_smem[ab + 3u + g * 2u];
+                let x_hi = x_smem[ab + 3u + g * 2u + 1u];
+                a{t} += f32((dot4(u_lo, x_lo) - b0 * 32) * sc0 + (dot4(u_hi, x_hi) - b1 * 32) * sc1) * (d_w * d_x);"#
+        )
+        .unwrap();
+    });
+    c.push_str("            }\n");
+    c
+}
+
+/// Q6_K MMVQ：8 lane 摊 1 个 super-block（每 lane 负责 1 个 32-权重组，
+/// 2 个 16-元素子块），bsum16 校正逐 token 重读，权重每 tile 只解包一遍。
+pub fn mmvq_q6k_shader_source() -> String {
+    mmvq_shader_source(
+        "linear_q6k_mmvq",
+        &format!(
+            "{MMVQ_HEAD}\n    const Q6K_ACT_VEC4: u32 = 19u;\n    const TILE_SB: u32 = 4u;\n    var<workgroup> x_smem: array<vec4<u32>, 608>;\n    var<workgroup> partial_v4: array<vec4<f32>, 256>;"
+        ),
+        r#"        let total_sbs = params.cols / 256u;
+        let sb_slot = lane >> 3u;
+        let g = lane & 7u;
+        let odd_g = (g & 1u) != 0u;
+        let qs_row = row * (total_sbs * 16u);
+        let sc_row = row * params.scales_stride;"#,
+        &mmvq_q6k_compute(),
+        "total_sbs",
+        "TILE_SB",
+        "Q6K_ACT_VEC4",
+        "tile_sbs",
+    )
+}
+
+fn mmvq_iq3s_compute() -> String {
+    let mut c = String::new();
+    c.push_str(
+        r#"            if (valid && sb_slot < tile_sbs) {
+                let sb = tile_start + sb_slot;
+                let sc_base = sc_row + sb * 4u;
+                let d_w = unpack2x16float(weight_scale[sc_base]).x;
+                let scales_w = weight_scale[sc_base + 1u];
+                let ls = i32(1u + 2u * ((scales_w >> (g * 4u)) & 0xfu));
+                let qh_w = weight_scale[sc_base + 2u + (g >> 2u)];
+                let qh_b = (qh_w >> ((g & 3u) * 8u)) & 0xffu;
+                let w_sb = qs_row + sb * 6u;
+                let qv = weight[w_sb + (g >> 1u)];
+                let q0 = select(qv.x, qv.z, odd_g);
+                let q1 = select(qv.y, qv.w, odd_g);
+                let sv = weight[w_sb + 4u + (g >> 2u)];
+                let sw = select(select(sv.x, sv.y, odd_g), select(sv.z, sv.w, odd_g), hi2_g);
+                let w_lo = iq3s_unpack_vec4(q0, qh_b & 0xfu, sw & 0xffffu);
+                let w_hi = iq3s_unpack_vec4(q1, (qh_b >> 4u) & 0xfu, sw >> 16u);
+"#,
+    );
+    push_mmvq_token_accum(&mut c, |c, t| {
+        writeln!(
+            c,
+            r#"                let ab = {t}u * tile_vec4 + sb_slot * IQ_ACT_VEC4;
+                let d_x = bitcast<f32>(x_smem[ab].x);
+                let x_lo = x_smem[ab + 3u + g * 2u];
+                let x_hi = x_smem[ab + 3u + g * 2u + 1u];
+                a{t} += f32((dot4(w_lo, x_lo) + dot4(w_hi, x_hi)) * ls) * (d_w * d_x);"#
+        )
+        .unwrap();
+    });
+    c.push_str("            }\n");
+    c
+}
+
+/// IQ3_S MMVQ：8 lane 摊 1 个 super-block（每 lane 1 个 32-权重组），
+/// 查表 + 符号解包每 tile 只做一遍，逐 token 只重读激活。
+pub fn mmvq_iq3s_shader_source() -> String {
+    mmvq_shader_source(
+        "linear_iq3s_mmvq",
+        &format!(
+            "{MMVQ_HEAD}\n    const IQ_ACT_VEC4: u32 = 19u;\n    const TILE_SB: u32 = 4u;\n    var<workgroup> x_smem: array<vec4<u32>, 608>;\n    var<workgroup> partial_v4: array<vec4<f32>, 256>;"
+        ),
+        r#"        let total_sbs = params.cols / 256u;
+        let sb_slot = lane >> 3u;
+        let g = lane & 7u;
+        let odd_g = (g & 1u) != 0u;
+        let hi2_g = (g & 2u) != 0u;
+        let qs_row = row * (total_sbs * 6u);
+        let sc_row = row * params.scales_stride;"#,
+        &mmvq_iq3s_compute(),
+        "total_sbs",
+        "TILE_SB",
+        "IQ_ACT_VEC4",
+        "tile_sbs",
+    )
+}
+
+fn mmvq_iq2s_compute() -> String {
+    let mut c = String::new();
+    c.push_str(
+        r#"            if (valid && sb_slot < tile_sbs) {
+                let sb = tile_start + sb_slot;
+                let sc_base = sc_row + sb * 5u;
+                // IQ2_S 的 scale 是 d * (0.5 + nibble) * 0.25 = d * 0.125 * (1 + 2 * nibble)
+                let d_w = unpack2x16float(weight_scale[sc_base]).x * 0.125;
+                let qh_b = (weight_scale[sc_base + 1u + half] >> byte_sh) & 0xffu;
+                let sc_b = (weight_scale[sc_base + 3u + half] >> byte_sh) & 0xffu;
+                let ls1 = i32(1u + 2u * (sc_b & 0xfu));
+                let ls2 = i32(1u + 2u * (sc_b >> 4u));
+                let w_sb = qs_row + sb * 4u;
+                let qv = weight[w_sb + half];
+                let qw = select(select(qv.x, qv.y, odd_g), select(qv.z, qv.w, odd_g), hi2_g);
+                let sv = weight[w_sb + 2u + half];
+                let sw = select(select(sv.x, sv.y, odd_g), select(sv.z, sv.w, odd_g), hi2_g);
+                let w_lo = iq2s_unpack_vec4(qw & 0xffffu, qh_b & 0xfu, sw & 0xffffu);
+                let w_hi = iq2s_unpack_vec4(qw >> 16u, (qh_b >> 4u) & 0xfu, sw >> 16u);
+"#,
+    );
+    push_mmvq_token_accum(&mut c, |c, t| {
+        writeln!(
+            c,
+            r#"                let ab = {t}u * tile_vec4 + sb_slot * IQ_ACT_VEC4;
+                let d_x = bitcast<f32>(x_smem[ab].x);
+                let x_lo = x_smem[ab + 3u + g * 2u];
+                let x_hi = x_smem[ab + 3u + g * 2u + 1u];
+                a{t} += f32(dot4(w_lo, x_lo) * ls1 + dot4(w_hi, x_hi) * ls2) * (d_w * d_x);"#
+        )
+        .unwrap();
+    });
+    c.push_str("            }\n");
+    c
+}
+
+/// IQ2_S MMVQ：8 lane 摊 1 个 super-block（每 lane 1 个 32-权重 block32），
+/// 查表 + 符号解包每 tile 只做一遍，逐 token 只重读激活。
+pub fn mmvq_iq2s_shader_source() -> String {
+    mmvq_shader_source(
+        "linear_iq2s_mmvq",
+        &format!(
+            "{MMVQ_HEAD}\n    const IQ_ACT_VEC4: u32 = 19u;\n    const TILE_SB: u32 = 4u;\n    var<workgroup> x_smem: array<vec4<u32>, 608>;\n    var<workgroup> partial_v4: array<vec4<f32>, 256>;"
+        ),
+        r#"        let total_sbs = params.cols / 256u;
+        let sb_slot = lane >> 3u;
+        let g = lane & 7u;
+        let odd_g = (g & 1u) != 0u;
+        let hi2_g = (g & 2u) != 0u;
+        let half = g >> 2u;
+        let byte_sh = (g & 3u) * 8u;
+        let qs_row = row * (total_sbs * 4u);
+        let sc_row = row * params.scales_stride;"#,
+        &mmvq_iq2s_compute(),
+        "total_sbs",
+        "TILE_SB",
+        "IQ_ACT_VEC4",
+        "tile_sbs",
+    )
 }
 
 pub fn reduce_splitk_shader_source() -> String {

@@ -31,6 +31,11 @@ pub(super) const GEMM_K_TOKENS: u32 = 64;
 /// 反而更快。
 pub(super) const GEMM_MIN_TOKENS: u32 = 8;
 
+/// 小批量多 token kernel（MMVQ）：每 workgroup 8 行 x 最多 8 token，权重只读一遍。
+pub(super) const MMVQ_TOKENS: u32 = 8;
+/// 小于等于该 token 数（或 GEMM 主块之后剩余 1..=MMVQ_MAX_TOKENS 个尾 token）走 MMVQ。
+pub(super) const MMVQ_MAX_TOKENS: u32 = 16;
+
 /// 宽变体 GEMM 的行数（shader 里是 `gemm_wide_shader_source` 的 `GEMM_BM`；
 /// token 分块同样是 GEMM_K_TOKENS）。
 pub(super) const GEMM_WIDE_ROWS: u32 = 128;
