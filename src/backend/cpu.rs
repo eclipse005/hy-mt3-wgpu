@@ -609,10 +609,9 @@ impl Backend for CpuBackend {
     }
 
     fn reset(&mut self) {
+        // Every token overwrites its own KV slot before `attention`/`attention_batch`
+        // reads `0..=position`, so zeroing the full KV buffer on reset is unnecessary.
         self.position = 0;
-        for cache in self.k_cache.iter_mut().chain(self.v_cache.iter_mut()) {
-            cache.fill(0.0);
-        }
     }
 
     fn chunk_size(&self) -> usize {
