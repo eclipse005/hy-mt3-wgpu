@@ -1,6 +1,6 @@
 # Hy-MT3-WGPU 交接文档
 
-更新日期：2026-12-02　当前版本：`0.1.3`　最后提交：`16a1feb`
+更新日期：2026-12-02　当前版本：`0.1.3`　最后提交：`02c13d1`
 
 把腾讯 Hy-MT3（GGUF，`hunyuan-dense` 架构）的推理移植为纯 Rust（无 Python / CUDA /
 llama.cpp 运行时依赖），后端双份：`cpu`（rayon）与 `wgpu`（Vulkan）。
@@ -15,6 +15,7 @@ llama.cpp 运行时依赖），后端双份：`cpu`（rayon）与 `wgpu`（Vulka
 | 项 | 值 |
 |---|---|
 | OS | Windows |
+| CPU | Intel Core Ultra 7 265K（20 核：8P + 12E；AVX2 + FMA + F16C + VEX AVX-VNNI） |
 | GPU | NVIDIA P104-100（GP104，8 GiB，PCIe 1.1 x4 ≈870 MB/s） |
 | 驱动时钟 | SM 1885-1911 MHz / mem 5005 MHz |
 | 图形 API | Vulkan，经 wgpu `30.0.1`（后端 `wgpu_core 30.0.2`）+ naga `30.0.2` |
@@ -88,7 +89,9 @@ HY_PROFILE=1 target/release/hy-mt3-bench.exe -m <model.gguf> --backend wgpu \
 
 | 变量 | 作用 |
 |---|---|
-| `HY_PROFILE=1` | 打开逐算子 timestamp 剖面 |
+| `HY_PROFILE=1` | WGPU：逐算子 timestamp 剖面；CPU：打印逐 chunk 各阶段耗时（`gate_up/down/qkv/o/act_tr_q/attn/...`，默认关闭零开销） |
+| `HY_NO_SIMD=1` | 强制 CPU 后端走标量回退路径 |
+| `HY_NO_VNNI=1` | 禁用 CPU VEX AVX-VNNI `Q8_0` 4×4 路径，强制回退纯 AVX2+FMA+F16C |
 | `HY_NO_DP4A=1` | 强制 `dot4I8Packed` 走标量回退路径（`dot4i8`） |
 | `HY_NO_GEMM=1` | 强制 prefill 也走 decode kernel（每 workgroup 1 token） |
 | `HY_NO_SPLITK=1` | 关掉 Split-K 分片与归约 |
@@ -104,8 +107,13 @@ target/release/gguf-inspect.exe D:/Hy-MT3/models/Hy-MT3-7B-IQ2.gguf
 ### llama.cpp 基线（同机同模型）
 
 ```bash
+# GPU CUDA 基线
 "C:/Users/ADMIN/下载/llama-b12823-bin-win-cuda-12.4-x64/llama-bench.exe" \
   -m <model.gguf> -ngl 99 -p 128 -n 64
+
+# 纯 CPU 基线（必须用 -dev none；CUDA 构建下 -ngl 0 仍会触发 PCIe 算子卸载）
+"C:/Users/ADMIN/下载/llama-b12823-bin-win-cuda-12.4-x64/llama-bench.exe" \
+  -m <model.gguf> -dev none -t 20 -p 128 -n 32 -r 2
 ```
 
 ---
@@ -139,6 +147,21 @@ target/release/gguf-inspect.exe D:/Hy-MT3/models/Hy-MT3-7B-IQ2.gguf
 | 1.8B-Q4_K_M | 1909.51 ± 1.15 (`67.0`) | 68.22 ± 0.11 |
 | 7B-Q4_K_M | 576.80 ± 0.59 (`221.9`) | 31.87 ± 0.57 |
 | 7B-IQ2 | 560.61 ± 0.35 (`228.3`) | 29.31 ± 0.01 |
+
+### 3.1b 纯 CPU 吞吐（2026-12-02，`02c13d1`，`hy-mt3-bench --backend cpu` vs `llama-bench -dev none -t 20`）
+
+同口径精确 token 实测（本项目 `--prompt-tokens 128 --max-tokens 32 --ignore-eos --warmup 1 --runs 3` 中位数；llama.cpp 使用 `ggml-cpu-alderlake.dll` `-dev none -t 20 -p 128 -n 32 -r 2`）：
+
+| 模型 | 优化前 CPU (`pp128`/`tg32`) | `llama.cpp` 纯 CPU (`pp128`/`tg32`) | **本项目纯 CPU (`pp128`/`tg32`)** | **vs `llama.cpp` (`pp128`/`tg32`)** | 较优化前提升 |
+|---|---:|---:|---:|---:|---:|
+| **1.8B-Q8_0** | `20.1` / `18.8` | `233.61` / `25.48` | **507.01** (`252.5 ms`) / **31.71** | **2.17×** / **1.24×** | 25.2× / 1.69× |
+| **1.8B-Q4_K_M** | `8.2` / `8.5` | `393.79` / `32.27` | **600.86** (`213.0 ms`, 峰 `634.2`) / **40.45** | **1.53×** / **1.25×** | 73.3× / 4.76× |
+| **7B-Q4_K_M** | `2.5` / `3.0` | `116.64` / `10.56` | **137.21** (`932.9 ms`, 峰 `154.0`) / **12.55** | **1.18×** / **1.19×** | 54.9× / 4.18× |
+| **7B-IQ2** | `2.9` / `3.2` | `128.40` / `10.25` | **141.35** (`905.6 ms`, 峰 `155.0`) / **15.14** | **1.10×** / **1.48×** | 48.7× / 4.73× |
+
+`HY_PROFILE=1` 热机单轮 CPU prefill 拆解（`chunk=128, pos=0`）：
+- `7B-Q4_K_M`（`820.2 ms`）：`gate_up=380.3 down=201.2 qkv=108.1 o=59.1 act_tr_q=19.8 attn=11.5 qkv_post=9.1 output=8.2 res_ffn=7.5 qkv_q=6.5 res_down=6.2 o_q=2.5`
+- `7B-IQ2`（`814.3 ms`）：`gate_up=379.4 down=199.5 qkv=107.5 o=58.6 act_tr_q=19.3 attn=11.6 qkv_post=8.7 output=8.2 res_ffn=7.0 qkv_q=5.9 res_down=5.8 o_q=2.5`
 
 ### 3.2 显存（ctx 4096）
 
@@ -214,8 +237,9 @@ src/gguf/          GGUF 读取；quant.rs 是 block 字节布局，iq_tables.rs 
                    （IQ2S_GRID 1024×u64、IQ3S_GRID 512×u32，取自 llama.cpp b12823）
 src/model/         模型加载、config、tensor 视图
 src/backend/
-  cpu.rs           rayon CPU 后端
-  quant.rs         dequantize_block / quantize_activation / dot_activated（CPU 参考实现）
+  cpu.rs           rayon CPU 后端（批处理 prefill CHUNK=128、零分配转置量化、融合 QKV/FFN/Attention）
+  cpu_simd.rs      纯 Rust 运行时探测 SIMD 内核（AVX2+FMA+F16C、VEX AVX-VNNI、标量回退）
+  quant.rs         dequantize_block / quantize_activation / dot_activated（CPU 参考实现与 32B 对齐块）
   wgsl_common.rs   shader 共用的 f16 转换片段
   wgpu_shader.rs   全部 linear kernel（decode + GEMM）的 WGSL 源码
   wgpu_activation.rs 激活量化 WGSL 源码
@@ -261,6 +285,14 @@ src/sampler.rs     repetition penalty → top-k → top-p → temperature → sa
 - 所有 per-token 张量是 `[tokens][stride]` 连续布局，算子用 `workgroup_id.y` 取 token
   （decode / MMVQ 例外：token 维走 `grid.y` / 寄存器复用）。
 - LM head 固定 `tokens=1`（只算最后一个 token 的 logits）。
+
+### CPU 后端执行模型
+
+- **运行时特性探测与零硬编码回退**：`cpu_simd.rs` 通过 `is_x86_feature_detected!` 在运行期选择 `AVX2+FMA+F16C` 与 VEX `AVX-VNNI`（`_mm256_dpbusd_avx_epi32`，非 EVEX AVX512-VNNI），`HY_NO_VNNI=1` 强制纯 AVX2，`HY_NO_SIMD=1` 强制标量回退；GGUF mmap 权重绝不全局展开，仅每线程 `TILE_SCRATCH` 持有 ~112 KiB L2 临时瓦片。
+- **批处理 prefill（`CPU_CHUNK_SIZE = 128`）与 2D 缓存分块**：
+  - K/IQ 量化（`Q4_K`/`Q6_K`/`IQ2_S`/`IQ3_S`）：按 `BM=16 × UNPACK_K_STRIP=16` 每 128 token 仅解包一次权重（`IQ2_S` 偏置 `+64`、`IQ3_S` 偏置 `+16` 彻底消除内层 `VPSIGNB`），外层 `t0` 步进 4、`PackedBsums4`（2.25 KiB）预打包 `bsums/d`、`sc_pair` 配合 `unpacklo/hi_epi64` 1-cycle 取双半块 scale、`c=0` 展开与 `hsum4_epi32` 4-token `__m128` 累加，16 寄存器零溢出；`Q8_0` 在支持 AVX-VNNI 时采用紧凑 36 B/block `q8_ax + q8_d`（`u = w ^ 0x80`）+ 预计算 `neg_bias` 的零 `VPSIGNB` `4×4` 微内核。
+  - 其余算子：融合 `linear_qkv_batch_rm` / `dot_activated_gate_up_silu_all`（含 `< 1 ULP` AVX2 `silu_mul_in_place` 与单 token 路径共用以消除 1-ULP 量化跳变）、零堆分配 SSE 4×4 分块 `transpose_and_quantize_batch`、RoPE cos/sin LUT、零分配 SIMD causal attention、以及非尾 chunk 跳过 LM head。
+  - `forward_token`（decode）走零溢出双行 `2×1` + `hsum4_epi32` 内核，与 `forward_chunk` 保持一致的逐 superblock 标量 FMA 累加顺序（`forward_chunk_matches_forward_token < 2e-3`）。
 
 ### 权重显存布局（改 kernel 前必读）
 
@@ -358,12 +390,14 @@ kernel 查到 4 字节打包网格值后，用 SWAR 的 `apply_signs4` 取负再
 
 ```bash
 cargo build --release --offline --bins     # 注意：cargo test 不会重建 bin
-cargo test  --offline --lib                # 3 passed（shader naga 校验 / tiles 一致性 / sampler）
+cargo test --release --offline --lib       # 10 passed（含 VNNI / HY_NO_VNNI=1 / HY_NO_SIMD=1 全三档）
 ```
 
 依赖本机模型与 GPU 的对拍（`--ignored`）：
 
 ```bash
+cargo test --release --offline --lib activated_dot_matches_dequantized_weights -- --ignored --nocapture
+cargo test --release --offline --lib forward_chunk_matches_forward_token       -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::linear_matches_cpu_dequantized_reference -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::q8_gemm_matches_cpu            -- --ignored --nocapture
 cargo test --release --offline --lib backend::wgpu::tests::k_quant_gemm_matches_cpu        -- --ignored --nocapture
@@ -424,6 +458,7 @@ blk.2.ffn_down.weight IQ3_S max_diff=0.0000014305115
 5. 本机运行间波动 5-10%，结论取多次中位数。
 6. `tests.rs` 里的 `q8_gemm_case` 会让 token 0 的偏差偏大（输入刻意含 .5 边界），
    断言只看 `per_token[1..]`。
+7. **llama.cpp 纯 CPU 对比必须用 `-dev none -t <N>`**：CUDA 构建版本下 `-ngl 0` 仍会通过 PCIe 卸载部分算子（曾使 1.8B-Q4_K_M 虚低至 `85.7 t/s`，真实纯 CPU 为 `393.8 t/s`）。
 
 ---
 
@@ -444,12 +479,18 @@ blk.2.ffn_down.weight IQ3_S max_diff=0.0000014305115
 | Q6_K / IQ2_S `i32` 分半合并累加（16 `isum` 寄存器） | 7B 慢 9.5~36% | 额外 16 活寄存器 + `IMUL` + 权重二次 LDS，回退 |
 | Q8_0 `BK=64` 零 prefetch（去掉 `BK=32` 双缓冲） | 1.8B-Q8_0 55.8 → 68.2 ms（−22%） | Q8_0 仅 10 prefetch 寄存器且权重带宽占比最高，保持双缓冲 |
 | `residual_norm` 删 `norm_buf[4096]` 改回读 `output0` | 7B `res_next` 1.46 → 1.71 ms | Pass 2 无屏障，smem `norm_buf` 快于 L2 回读，保留 `norm_buf` |
+| CPU：`1×8` 寄存器分块 | 25-26 活 YMM 严重溢出 | 改用零溢出 `2×4` + `hsum4_epi32`（2 个 `__m128` 累加器） |
+| CPU：2-row 外层 / 128-token 内层解包 | 7B L2 激活流高达 300 GB（95 t/s 封顶） | 改为 2D 分块 `BM=16 × KB=16`、`t0` 外层步进 4 |
+| CPU：`UNPACK_K_STRIP=4` + `pack_act_k4` 拷贝 `qs` | 7B 慢 35–48 ms | 冗余拷贝 `qs` 且 4× strip 切分开销大于 Arrow Lake 3-4 MiB L2 读延迟，改为 `UNPACK_K_STRIP=16` 且只预打包 2.25 KiB `PackedBsums4` |
+| CPU：K/IQ `VPDPBUSD × 2 + VPACKSSDW` 与 `bm=8` 融合 `gate_up` | 7B-Q4_K_M `979 vs 820 ms`（慢 19%） | 按行分段导致 `x0..x3` 加载翻倍且双内联膨胀；K/IQ 保持纯 AVX2 `2×4`（且通用无 VNNI 依赖），仅 `Q8_0` 用 VNNI `4×4` |
 
 ---
 
 ## 10. 最近提交
 
 ```text
+02c13d1 perf(cpu): AVX2+FMA+F16C and VEX AVX-VNNI tiled CPU backend surpassing llama.cpp
+3d5b25f docs: update HANDOFF with Phase 5 exact pp128/256/512 + tg64 verified benchmarks (16a1feb)
 16a1feb perf: 256-thread silu_mul_q8_0, dual-quant Q8_K+Q8_0 residual fusion, bank-conflict-free w_sc_smem, and exact-token bench
 3d22478 docs: update HANDOFF with Round 2 verified architecture and benchmarks (8f2d71e)
 8f2d71e perf: portable subgroup reductions, zero-prefetch K/IQ GEMMs, mixed-Q8K fusion, and Split-K tuning
@@ -491,6 +532,6 @@ b294a13 perf: batch prefill chunks across a token dimension
 
 ## 11. 已知限制（事实）
 
-1. **prefill 与 decode 已在 4 个模型上以精确同口径全面超越 llama.cpp CUDA**（`pp128` 实测中位数 **1.01–1.11×**，`tg64` **1.34–1.68×**，见 §3.1）；WGSL 当前仅暴露 2-arg `dot4I8Packed`（`OpSDot + OpIAdd`，本机 Vulkan 屋顶 `7.63 TMAC/s` vs 硬件 `IDP4A` `12.85 TMAC/s`），当前 5 套 GEMM 已达 `4.2–5.0 TMAC/s`，逼近标准 WGSL 可移植上限。
+1. **GPU 与纯 CPU 双后端的 prefill 与 decode 均已在 4 个模型上以精确同口径全面超越 llama.cpp**：WGPU 对比 CUDA（`pp128` **1.01–1.11×**，`tg64` **1.34–1.68×**，见 §3.1）；纯 Rust CPU 对比 `llama-bench -dev none -t 20`（`pp128` **1.10–2.17×**，`tg32` **1.19–1.48×**，见 §3.1b）。WGSL 当前仅暴露 2-arg `dot4I8Packed`（`OpSDot + OpIAdd`，本机 Vulkan 屋顶 `7.63 TMAC/s` vs 硬件 `IDP4A` `12.85 TMAC/s`），当前 5 套 GEMM 已达 `4.2–5.0 TMAC/s`，逼近标准 WGSL 可移植上限。
 2. **7B 加载时间**：8.3–11.9 s，已逼近 PCIe 1.1 x4（≈870 MB/s）传输与磁盘读取之和的物理下限。
 3. **显存对比表不完整**：llama.cpp 侧只有 1.8B-Q8_0 一个可信读数（2223 MiB），其余需空卡重测。
