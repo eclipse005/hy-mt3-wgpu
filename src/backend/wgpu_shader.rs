@@ -1662,7 +1662,11 @@ struct ReduceParams {
     total_vec4: u32,
     split_k: u32,
     split_plane_vec4: u32,
-    pad: u32,
+    rows_vec4: u32,
+    out_stride_vec4: u32,
+    row_offset_vec4: u32,
+    pad0: u32,
+    pad1: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: ReduceParams;
@@ -1677,7 +1681,12 @@ fn reduce_splitk(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var s = 0u; s < params.split_k; s++) {
         sum += partials[s * params.split_plane_vec4 + idx];
     }
-    output[idx] = sum;
+    // partials 是 GEMM 写出的稠密布局 [split_id][token][0..rows)；
+    // 按 target 输出的真实 row_offset/out_stride 写回（混量化 fused group
+    // 的各 group 只占输出的一段行）。
+    let tok = idx / params.rows_vec4;
+    let row_v4 = idx % params.rows_vec4;
+    output[tok * params.out_stride_vec4 + params.row_offset_vec4 + row_v4] = sum;
 }
 "#
     .to_owned()

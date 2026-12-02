@@ -165,8 +165,14 @@ impl InferenceEngine {
         let chunk = self.backend.chunk_size().max(1);
         let mut logits = Vec::new();
         let mut position = 0;
-        for block in tokens.chunks(chunk) {
-            logits = self.forward_chunk(block, position)?;
+        for (index, block) in tokens.chunks(chunk).enumerate() {
+            // 只有最后一个 chunk 需要 logits：非尾块跳过 LM head 与回读。
+            let is_last = (index + 1) * chunk >= tokens.len();
+            if is_last {
+                logits = self.forward_chunk(block, position)?;
+            } else {
+                self.forward_chunk_no_logits(block, position)?;
+            }
             position += block.len();
         }
         Ok(logits)
@@ -178,6 +184,10 @@ impl InferenceEngine {
 
     fn forward_chunk(&mut self, tokens: &[u32], position: usize) -> Result<Vec<f32>> {
         catch_wgpu(|| self.backend.forward_chunk(&self.model, tokens, position))
+    }
+
+    fn forward_chunk_no_logits(&mut self, tokens: &[u32], position: usize) -> Result<()> {
+        catch_wgpu(|| self.backend.forward_chunk_no_logits(&self.model, tokens, position))
     }
 
     fn can_fallback(&self, error: &anyhow::Error) -> bool {
@@ -234,8 +244,14 @@ impl InferenceEngine {
         let chunk = self.backend.chunk_size().max(1);
         let mut logits = Vec::new();
         let mut position = 0;
-        for block in prompt.chunks(chunk) {
-            logits = self.forward_chunk(block, position)?;
+        for (index, block) in prompt.chunks(chunk).enumerate() {
+            // 只有最后一个 chunk 需要 logits：非尾块跳过 LM head 与回读。
+            let is_last = (index + 1) * chunk >= prompt.len();
+            if is_last {
+                logits = self.forward_chunk(block, position)?;
+            } else {
+                self.forward_chunk_no_logits(block, position)?;
+            }
             position += block.len();
         }
         let prompt_ms = prompt_start.elapsed().as_secs_f64() * 1000.0;

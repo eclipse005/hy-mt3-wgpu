@@ -9,11 +9,10 @@ use super::linear::WgpuLinear;
 use crate::backend::Backend;
 use crate::model::HunyuanDense;
 
-/// 一次 forward_chunk 最多处理的 token 数：与 prefill GEMM 的 token tile 一致，
-/// 这样一块正好一次 dispatch，不需要在 kernel 里再切 token。
-/// 一次 forward_chunk 最多处理的 token 数。等于 4 个 GEMM token tile：
+/// 一次 forward_chunk 最多处理的 token 数。等于 4 个 GEMM token tile（BT=64）：
 /// 每多一点都要重读全部权重，所以块越大越省带宽（L2 还能接住同一行块的重读）。
-pub(super) const CHUNK: usize = (super::tiles::GEMM_TOKENS as usize) * 4;
+/// 256 也让 132 token 级别的 7B prompt 不再切出 128+4 的尾块。
+pub(super) const CHUNK: usize = (super::tiles::GEMM_K_TOKENS as usize) * 4;
 
 struct GpuLayer {
     qkv: WgpuLinear,
@@ -44,6 +43,7 @@ pub(crate) struct WgpuBackend {
     projected: Buffer,
     gate_up: Buffer,
     activated: Buffer,
+    _activation_scratch: Buffer,
     logits: Buffer,
     readback: Buffer,
     capacity: usize,
@@ -182,8 +182,43 @@ impl WgpuBackend {
             mapped_at_creation: false,
         });
 
+        // 同一层内所有 linear group 在同一 compute pass 里顺序执行，全部共用
+        // 一块 activation scratch：按「层张量 × chunk tokens」与「output × 1 token」
+        // 的最大激活字数分配一次，免去每层每 group 一块（160+ 块、几百 MiB）。
         let output_tensor = model.output.as_ref().unwrap_or(&model.token_embd);
-        let output = WgpuLinear::new(core.clone(), model, output_tensor, &last_norm, &logits, 1)?;
+        let output_act_words = activation_words(&core, output_tensor, 1);
+        let mut max_layer_act_words = 0usize;
+        for layer in &model.layers {
+            for tensor in [
+                &layer.q,
+                &layer.k,
+                &layer.v,
+                &layer.o,
+                &layer.gate,
+                &layer.up,
+                &layer.down,
+            ] {
+                max_layer_act_words = max_layer_act_words.max(activation_words(&core, tensor, 1));
+            }
+        }
+        // output 以 tokens=1 运行，层张量以 tokens=chunk 运行。
+        let act_scratch_bytes = (max_layer_act_words * chunk).max(output_act_words) * 4;
+        let activation_scratch = storage_buffer(
+            &core.device,
+            "hy-mt3-activation-scratch",
+            act_scratch_bytes,
+            BufferUsages::COPY_DST,
+        );
+
+        let output = WgpuLinear::new_with_scratch(
+            core.clone(),
+            model,
+            output_tensor,
+            &last_norm,
+            &logits,
+            1,
+            Some(&activation_scratch),
+        )?;
         // 流水线起点：output/token_embd 的 staging 写入已入队，立即 submit 让它开始
         // 上传，与 layer 0 的 CPU repack 重叠；不再阻塞等待。
         // prev_submit 记录“上一次 submit”的索引：任意时刻最多 1 层的上传在飞。
@@ -212,30 +247,41 @@ impl WgpuBackend {
         for (index, layer) in model.layers.iter().enumerate() {
             let current = 0;
             let next = 1;
-            let qkv_linear = WgpuLinear::new_fused(
+            let qkv_linear = WgpuLinear::new_fused_with_scratch(
                 core.clone(),
                 model,
                 &[&layer.q, &layer.k, &layer.v],
                 &norm,
                 &qkv,
                 chunk,
+                Some(&activation_scratch),
             )?;
-            let o = WgpuLinear::new(core.clone(), model, &layer.o, &attention, &projected, chunk)?;
-            let gate_up_linear = WgpuLinear::new_fused(
+            let o = WgpuLinear::new_with_scratch(
+                core.clone(),
+                model,
+                &layer.o,
+                &attention,
+                &projected,
+                chunk,
+                Some(&activation_scratch),
+            )?;
+            let gate_up_linear = WgpuLinear::new_fused_with_scratch(
                 core.clone(),
                 model,
                 &[&layer.gate, &layer.up],
                 &norm,
                 &gate_up,
                 chunk,
+                Some(&activation_scratch),
             )?;
-            let down = WgpuLinear::new(
+            let down = WgpuLinear::new_with_scratch(
                 core.clone(),
                 model,
                 &layer.down,
                 &activated,
                 &projected,
                 chunk,
+                Some(&activation_scratch),
             )?;
             let q_norm = weight_buffer(&core, &layer.q_norm);
             let k_norm = weight_buffer(&core, &layer.k_norm);
@@ -390,6 +436,7 @@ impl WgpuBackend {
             projected,
             gate_up,
             activated,
+            _activation_scratch: activation_scratch,
             logits,
             readback,
             capacity,
@@ -399,6 +446,19 @@ impl WgpuBackend {
             position: 0,
         })
     }
+}
+
+/// 该张量以 `tokens` 个 token 运行时 activation scratch 需要多少 u32 字。
+fn activation_words(core: &WgpuCore, tensor: &crate::model::QuantTensor, tokens: usize) -> usize {
+    let dp4a = match tensor.quant() {
+        crate::gguf::QuantType::Q4_K => core.q4k_dp4a,
+        crate::gguf::QuantType::Q6_K => core.q6k_dp4a,
+        crate::gguf::QuantType::IQ2_S => core.iq2s_dp4a,
+        crate::gguf::QuantType::IQ3_S => core.iq3s_dp4a,
+        _ => false,
+    };
+    crate::backend::wgpu_activation::activation_words_for(tensor.quant(), tensor.cols(), dp4a)
+        * tokens
 }
 
 fn weight_buffer(core: &WgpuCore, values: &[f32]) -> Buffer {
@@ -414,81 +474,17 @@ fn weight_buffer(core: &WgpuCore, values: &[f32]) -> Buffer {
 }
 
 impl WgpuBackend {
-    fn report_profile(&self, labels: &[&'static str]) {
-        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let Some(profiler) = self.core.profiler.as_ref() else {
-            return;
-        };
-        let readback = profiler.readback.clone();
-        let (sender, receiver) = mpsc::channel();
-        readback.slice(..).map_async(MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        if self
-            .core
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .is_err()
-        {
-            return;
-        }
-        if !receiver.recv().map(|r| r.is_ok()).unwrap_or(false) {
-            return;
-        }
-        let mapped = match readback.slice(..).get_mapped_range() {
-            Ok(mapped) => mapped,
-            Err(_) => return,
-        };
-        let stamps: Vec<u64> = bytemuck::cast_slice(&mapped[..]).to_vec();
-        drop(mapped);
-        readback.unmap();
-        if ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let mut totals: Vec<(&'static str, f64)> = Vec::new();
-        for (index, label) in labels.iter().enumerate() {
-            let delta = stamps[index + 1].saturating_sub(stamps[index]) as f64 / 1e6;
-            match totals.iter_mut().find(|(name, _)| name == label) {
-                Some(entry) => entry.1 += delta,
-                None => totals.push((label, delta)),
-            }
-        }
-        let pass_ms = stamps[labels.len()].saturating_sub(stamps[0]) as f64 / 1e6;
-        let sum: f64 = totals.iter().map(|(_, ms)| *ms).sum();
-        println!(
-            "--- HY_PROFILE: token pass {pass_ms:.3} ms (gaps {:.3} ms) ---",
-            pass_ms - sum
-        );
-        totals.sort_by(|a, b| b.1.total_cmp(&a.1));
-        for (label, ms) in &totals {
-            println!(
-                "{label:>10}: {ms:8.3} ms  {:5.1}%  per_layer={:.3} ms",
-                ms / pass_ms * 100.0,
-                ms / self.layers.len() as f64
-            );
-        }
-    }
-}
-
-impl Backend for WgpuBackend {
-    fn name(&self) -> &str {
-        &self.core.adapter_name
-    }
-
-    fn reset(&mut self) {
-        self.position = 0;
-    }
-
-    fn chunk_size(&self) -> usize {
-        self.step
-    }
-
-    fn forward_chunk(
+    /// `forward_chunk` 的主体。`need_logits == false` 时（多 chunk prefill 的非尾块）
+    /// 跳过 last_norm 拷贝、output（LM head）pass 和 logits 回读，只把主 pass 提交
+    /// 并等待完成——省掉 LM head 全量权重扫描、一次 device→host 拷贝和一次 map
+    /// 回读，同时保证每块都在自己的 TDR 窗口内结束。
+    fn forward_chunk_inner(
         &mut self,
         model: &HunyuanDense,
         tokens: &[u32],
         position: usize,
-    ) -> Result<Vec<f32>> {
+        need_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
         if position != self.position {
             bail!(
                 "WGPU backend expected position {}, got {position}",
@@ -528,7 +524,9 @@ impl Backend for WgpuBackend {
             for _ in 0..self.layers.len() {
                 labels.extend(LAYER_LABELS);
             }
-            labels.push("output");
+            if need_logits {
+                labels.push("output");
+            }
         }
         let mut tick = 0u32;
         let mut encoder =
@@ -608,25 +606,32 @@ impl Backend for WgpuBackend {
                 mark!();
                 layer.residual_next.record_xy(&mut pass, 1, count as u32);
             }
-        }
-        encoder.copy_buffer_to_buffer(
-            &self.norm,
-            ((count - 1) * hidden * 4) as u64,
-            &self.last_norm,
-            0,
-            (hidden * 4) as u64,
-        );
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("hy-mt3-output-pass"),
-                timestamp_writes: None,
-            });
-            if let Some(profiler) = self.core.profiler.as_ref() {
-                pass.write_timestamp(&profiler.queries, tick);
+            if !need_logits {
+                // 非尾块没有 output pass 补最后两个时间戳，在主 pass 末尾补一个，
+                // 让 stamps[0..=labels.len()] 全部有效（report_profile 需要）。
+                mark!();
             }
-            self.output.record(&mut pass, 1);
-            if let Some(profiler) = self.core.profiler.as_ref() {
-                pass.write_timestamp(&profiler.queries, tick + 1);
+        }
+        if need_logits {
+            encoder.copy_buffer_to_buffer(
+                &self.norm,
+                ((count - 1) * hidden * 4) as u64,
+                &self.last_norm,
+                0,
+                (hidden * 4) as u64,
+            );
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hy-mt3-output-pass"),
+                    timestamp_writes: None,
+                });
+                if let Some(profiler) = self.core.profiler.as_ref() {
+                    pass.write_timestamp(&profiler.queries, tick);
+                }
+                self.output.record(&mut pass, 1);
+                if let Some(profiler) = self.core.profiler.as_ref() {
+                    pass.write_timestamp(&profiler.queries, tick + 1);
+                }
             }
         }
         let _ = tick;
@@ -641,32 +646,137 @@ impl Backend for WgpuBackend {
                 (profile_len as u64 + 1) * 8,
             );
         }
-        encoder.copy_buffer_to_buffer(
-            &self.logits,
-            0,
-            &self.readback,
-            0,
-            (cfg.vocab_size * 4) as u64,
-        );
-        self.core.queue.submit(Some(encoder.finish()));
-        let readback = self.readback.clone();
+        if need_logits {
+            encoder.copy_buffer_to_buffer(
+                &self.logits,
+                0,
+                &self.readback,
+                0,
+                (cfg.vocab_size * 4) as u64,
+            );
+        }
+        let submission = self.core.queue.submit(Some(encoder.finish()));
+        if need_logits {
+            let readback = self.readback.clone();
+            let (sender, receiver) = mpsc::channel();
+            readback.slice(..).map_async(MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            self.core.device.poll(wgpu::PollType::wait_indefinitely())?;
+            receiver
+                .recv()
+                .context("WGPU readback callback was dropped")??;
+            let mapped = readback.slice(..).get_mapped_range()?;
+            let logits = bytemuck::cast_slice(&mapped[..]).to_vec();
+            drop(mapped);
+            readback.unmap();
+            self.position += count;
+            if profile_len > 0 {
+                self.report_profile(&labels);
+            }
+            Ok(Some(logits))
+        } else {
+            // 非尾块也必须在本块内等待完成：多 chunk prompt 不把 >2s 的工作堆进
+            // 同一个 Windows TDR 窗口。
+            self.core.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })?;
+            self.position += count;
+            if profile_len > 0 {
+                self.report_profile(&labels);
+            }
+            Ok(None)
+        }
+    }
+
+    fn report_profile(&self, labels: &[&'static str]) {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Some(profiler) = self.core.profiler.as_ref() else {
+            return;
+        };
+        let readback = profiler.readback.clone();
         let (sender, receiver) = mpsc::channel();
         readback.slice(..).map_async(MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.core.device.poll(wgpu::PollType::wait_indefinitely())?;
-        receiver
-            .recv()
-            .context("WGPU readback callback was dropped")??;
-        let mapped = readback.slice(..).get_mapped_range()?;
-        let logits = bytemuck::cast_slice(&mapped[..]).to_vec();
+        if self
+            .core
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .is_err()
+        {
+            return;
+        }
+        if !receiver.recv().map(|r| r.is_ok()).unwrap_or(false) {
+            return;
+        }
+        let mapped = match readback.slice(..).get_mapped_range() {
+            Ok(mapped) => mapped,
+            Err(_) => return,
+        };
+        let stamps: Vec<u64> = bytemuck::cast_slice(&mapped[..]).to_vec();
         drop(mapped);
         readback.unmap();
-        self.position += count;
-        if profile_len > 0 {
-            self.report_profile(&labels);
+        if ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
         }
-        Ok(logits)
+        let mut totals: Vec<(&'static str, f64)> = Vec::new();
+        for (index, label) in labels.iter().enumerate() {
+            let delta = stamps[index + 1].saturating_sub(stamps[index]) as f64 / 1e6;
+            match totals.iter_mut().find(|(name, _)| name == label) {
+                Some(entry) => entry.1 += delta,
+                None => totals.push((label, delta)),
+            }
+        }
+        let pass_ms = stamps[labels.len()].saturating_sub(stamps[0]) as f64 / 1e6;
+        let sum: f64 = totals.iter().map(|(_, ms)| *ms).sum();
+        println!(
+            "--- HY_PROFILE: token pass {pass_ms:.3} ms (gaps {:.3} ms) ---",
+            pass_ms - sum
+        );
+        totals.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (label, ms) in &totals {
+            println!(
+                "{label:>10}: {ms:8.3} ms  {:5.1}%  per_layer={:.3} ms",
+                ms / pass_ms * 100.0,
+                ms / self.layers.len() as f64
+            );
+        }
+    }
+}
+
+impl Backend for WgpuBackend {
+    fn name(&self) -> &str {
+        &self.core.adapter_name
+    }
+
+    fn reset(&mut self) {
+        self.position = 0;
+    }
+
+    fn chunk_size(&self) -> usize {
+        self.step
+    }
+
+    fn forward_chunk(
+        &mut self,
+        model: &HunyuanDense,
+        tokens: &[u32],
+        position: usize,
+    ) -> Result<Vec<f32>> {
+        let logits = self.forward_chunk_inner(model, tokens, position, true)?;
+        logits.ok_or_else(|| anyhow::anyhow!("forward_chunk produced no logits"))
+    }
+
+    fn forward_chunk_no_logits(
+        &mut self,
+        model: &HunyuanDense,
+        tokens: &[u32],
+        position: usize,
+    ) -> Result<()> {
+        let _ = self.forward_chunk_inner(model, tokens, position, false)?;
+        Ok(())
     }
 
     fn forward_token(

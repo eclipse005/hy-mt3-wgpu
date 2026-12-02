@@ -13,7 +13,7 @@ pub(super) const DECODE_LANES_PER_ROW: u32 = 32;
 /// prefill GEMM：一个 workgroup 覆盖多少行 / 多少 token（shader 里是 `GEMM_BM` / `GEMM_BT`）。
 /// GEMM_ROWS 仍是窄版 `gemm_shader_source` 的 `GEMM_BM`；GEMM_TOKENS（BT=32 的旧
 /// 分块，已无 shader 对应）只剩派生用途：GEMM_TOKENS*2 = 64 是 allow_split_k 的
-/// token 门限，GEMM_TOKENS*4 = 128 是 backend 的 prefill CHUNK。
+/// token 门限。backend 的 prefill CHUNK = GEMM_K_TOKENS*4 = 256。
 pub(super) const GEMM_ROWS: u32 = 64;
 pub(super) const GEMM_TOKENS: u32 = 32;
 

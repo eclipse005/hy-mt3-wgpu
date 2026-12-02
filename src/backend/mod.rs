@@ -44,6 +44,18 @@ pub trait Backend: Send {
         }
         Ok(logits)
     }
+
+    /// 处理连续 tokens 但不返回 logits（多 chunk prefill 的非尾块可跳过 LM head
+    /// 与回读）。默认实现退化为 [`Backend::forward_chunk`] 并丢弃结果。
+    fn forward_chunk_no_logits(
+        &mut self,
+        model: &HunyuanDense,
+        tokens: &[u32],
+        position: usize,
+    ) -> Result<()> {
+        let _ = self.forward_chunk(model, tokens, position)?;
+        Ok(())
+    }
 }
 
 pub(crate) use quant::{dequantize_row, dot_activated, quantize_activation};

@@ -69,7 +69,11 @@ struct ReduceParams {
     total_vec4: u32,
     split_k: u32,
     split_plane_vec4: u32,
-    pad: u32,
+    rows_vec4: u32,
+    out_stride_vec4: u32,
+    row_offset_vec4: u32,
+    pad0: u32,
+    pad1: u32,
 }
 
 #[repr(C)]
@@ -309,6 +313,7 @@ impl LinearGroup {
         out_stride: usize,
         base_row_offset: usize,
         allow_split_k: bool,
+        shared_activation: Option<&Buffer>,
     ) -> Result<Self> {
         let first = tensors
             .first()
@@ -368,8 +373,12 @@ impl LinearGroup {
         let enable_split_k = allow_split_k
             && (quant == QuantType::Q8_0 || q4k_fast || q6k_fast || iq2s_fast || iq3s_fast)
             && single_chunk
-            && base_row_offset == 0
-            && rows == out_stride
+            // 混量化 fused group（如 7B 的 q=Q6_K + k/v=Q8_0）也允许 Split-K：
+            // GEMM 先把结果稠密写进 split_k_scratch（[split_id][tok][0..rows)），
+            // reduce 再按真实的 row_offset/out_stride 写回 fused 输出，只要求
+            // 三者都是 4 的倍数（reduce 以 vec4 为单位读写）。
+            && base_row_offset.is_multiple_of(4)
+            && out_stride.is_multiple_of(4)
             && rows.is_multiple_of(4)
             && split_k_bytes <= core.split_k_scratch.size() as usize;
 
@@ -378,12 +387,19 @@ impl LinearGroup {
             cols,
             q4k_fast || q6k_fast || iq2s_fast || iq3s_fast,
         );
-        let activation = storage_buffer(
-            &core.device,
-            "hy-mt3-activation",
-            activation_len * tokens * 4,
-            BufferUsages::COPY_DST,
-        );
+        // 同一层内所有 linear group 在同一个 compute pass 里顺序执行，可以共用
+        // 一块 activation scratch；调用方给的共享 buffer 够大就直接绑它（零新分配），
+        // 否则（如测试）退回私有 buffer。
+        let needed_bytes = activation_len * tokens * 4;
+        let activation = match shared_activation {
+            Some(buf) if buf.size() as usize >= needed_bytes => buf.clone(),
+            _ => storage_buffer(
+                &core.device,
+                "hy-mt3-activation",
+                needed_bytes,
+                BufferUsages::COPY_DST,
+            ),
+        };
         let activation_params_data = ActivationParams {
             cols: cols as u32,
             block_len: quant.block_len() as u32,
@@ -780,6 +796,15 @@ impl LinearGroup {
         let plane = if split_k > 1 { tokens * rows } else { 0 };
         params.split_k = split_k;
         params.split_plane = plane;
+        // Split-K 时把 GEMM 输出重定向成 split_k_scratch 里的稠密布局
+        // [split_id][token][0..rows)，reduce 再按真实 row_offset/out_stride 写回
+        // fused 输出——GEMM shader 本身不需要任何改动。
+        let out_row_offset = params.row_offset;
+        let out_stride = params.out_stride;
+        if split_k > 1 {
+            params.row_offset = 0;
+            params.out_stride = rows;
+        }
         self.core
             .queue
             .write_buffer(&chunk.params, 0, bytemuck::bytes_of(params));
@@ -805,7 +830,11 @@ impl LinearGroup {
                 total_vec4,
                 split_k,
                 split_plane_vec4: total_vec4,
-                pad: 0,
+                rows_vec4: rows / 4,
+                out_stride_vec4: out_stride / 4,
+                row_offset_vec4: out_row_offset / 4,
+                pad0: 0,
+                pad1: 0,
             };
             self.core
                 .queue
@@ -818,6 +847,8 @@ impl LinearGroup {
 }
 
 impl WgpuLinear {
+    /// 仅测试使用的转发 shim（测试用例固定传 None，保持测试调用点不动）。
+    #[cfg(test)]
     pub(super) fn new(
         core: Arc<WgpuCore>,
         model: &HunyuanDense,
@@ -826,9 +857,34 @@ impl WgpuLinear {
         output: &Buffer,
         tokens: usize,
     ) -> Result<Self> {
-        Self::new_fused(core, model, &[tensor], input, output, tokens)
+        Self::new_with_scratch(core, model, tensor, input, output, tokens, None)
     }
 
+    /// 与 `new` 相同，但允许复用调用方提供的共享 activation scratch
+    /// （容量足够时零新分配）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_scratch(
+        core: Arc<WgpuCore>,
+        model: &HunyuanDense,
+        tensor: &QuantTensor,
+        input: &Buffer,
+        output: &Buffer,
+        tokens: usize,
+        shared_activation: Option<&Buffer>,
+    ) -> Result<Self> {
+        Self::new_fused_with_scratch(
+            core,
+            model,
+            &[tensor],
+            input,
+            output,
+            tokens,
+            shared_activation,
+        )
+    }
+
+    /// 仅测试使用的转发 shim（测试用例固定传 None，保持测试调用点不动）。
+    #[cfg(test)]
     pub(super) fn new_fused(
         core: Arc<WgpuCore>,
         model: &HunyuanDense,
@@ -836,6 +892,21 @@ impl WgpuLinear {
         input: &Buffer,
         output: &Buffer,
         tokens: usize,
+    ) -> Result<Self> {
+        Self::new_fused_with_scratch(core, model, tensors, input, output, tokens, None)
+    }
+
+    /// 与 `new_fused` 相同，但允许复用调用方提供的共享 activation
+    /// scratch（容量足够时零新分配）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_fused_with_scratch(
+        core: Arc<WgpuCore>,
+        model: &HunyuanDense,
+        tensors: &[&QuantTensor],
+        input: &Buffer,
+        output: &Buffer,
+        tokens: usize,
+        shared_activation: Option<&Buffer>,
     ) -> Result<Self> {
         let first = tensors
             .first()
@@ -862,7 +933,9 @@ impl WgpuLinear {
             spans.push((start, end));
             start = end;
         }
-        let allow_split_k = spans.len() == 1;
+        // 所有 group（含混量化 fused 拆出的多组）都允许 Split-K：group 的
+        // row_offset/out_stride 由 dispatch_gemm 经 scratch 稠密布局间接处理。
+        let allow_split_k = true;
         let mut groups = Vec::with_capacity(spans.len());
         let mut row_offset = 0usize;
         for (s, e) in spans {
@@ -878,6 +951,7 @@ impl WgpuLinear {
                 total_rows,
                 row_offset,
                 allow_split_k,
+                shared_activation,
             )?);
             row_offset += group_rows;
         }

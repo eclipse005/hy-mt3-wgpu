@@ -2081,3 +2081,167 @@ fn q8_k_activation_matches_cpu() {
         }
     }
 }
+
+/// 7B 混量化 fused QKV（q=Q6_K + k/v=Q8_0）+ Split-K 对拍。tokens=64 恰好达到
+/// allow_split_k 门限（GEMM_TOKENS*2），k+v group（2048 行）会以非零
+/// row_offset=4096、out_stride=6144 走 Split-K：GEMM 稠密写入 split_k_scratch，
+/// reduce 再按真实偏移写回 fused 输出——reduce 的偏移算错会直接表现为巨大偏差。
+#[test]
+#[ignore = "requires a local GGUF and a wgpu adapter"]
+fn mixed_quant_fused_qkv_splitk_matches_cpu() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-7B-IQ2.gguf").unwrap();
+    let layer = &model.layers[0];
+    assert_eq!(format!("{}", layer.q.quant()), "Q6_K");
+    assert_eq!(format!("{}", layer.k.quant()), "Q8_0");
+    assert_eq!(format!("{}", layer.v.quant()), "Q8_0");
+    let tensors = [&layer.q, &layer.k, &layer.v];
+    let tokens = 64usize;
+    let cols = layer.q.cols();
+    let rows: usize = tensors.iter().map(|tensor| tensor.rows()).sum();
+    let mut flat = Vec::with_capacity(cols * tokens);
+    for t in 0..tokens {
+        flat.extend((0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0 + t as f32 * 7.0) / 23.0));
+    }
+    let core = Arc::new(WgpuCore::new(None, 64, 128, 16, 11158840.0, tokens).unwrap());
+    let input_buffer = f32_buffer(&core, &flat);
+    let output_buffer = storage_buffer(
+        &core.device,
+        "mixed-qkv-splitk-output",
+        rows * tokens * 4,
+        BufferUsages::COPY_SRC,
+    );
+    let linear = WgpuLinear::new_fused(
+        core.clone(),
+        &model,
+        &tensors,
+        &input_buffer,
+        &output_buffer,
+        tokens,
+    )
+    .unwrap();
+    let mut encoder = core.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        linear.record(&mut pass, tokens);
+    }
+    core.queue.submit([encoder.finish()]);
+    let actual = read_f32(&core, &output_buffer);
+    // Q8_0 的 k/v 用 GPU 自己的激活量化做参考（与 GEMM 实际消费的激活逐位一致，
+    // 只剩 GEMM 求和顺序噪声）；CPU 量化参考会因 SPIR-V 除法 ulp 差异翻动 LSB，
+    // 掩盖真实误差（见 q8_gpu_activation 的说明）。Q6_K 的 q 用 CPU 参考即可。
+    let gpu_blocks = q8_gpu_activation(&core, &input_buffer, cols, tokens);
+    let check_tokens = [0usize, 1, tokens / 2, tokens - 1];
+    let mut worst = [(0.0f32, 0usize); 3];
+    for &t in &check_tokens {
+        let token_input = &flat[t * cols..(t + 1) * cols];
+        for (index, tensor) in tensors.iter().enumerate() {
+            let offset: usize = tensors.iter().take(index).map(|t| t.rows()).sum();
+            let activation = if tensor.quant() == crate::gguf::QuantType::Q8_0 {
+                crate::backend::quant::QuantActivation::Q8_0(gpu_blocks[t].clone())
+            } else {
+                quantize_activation(token_input, tensor.quant()).unwrap()
+            };
+            for row in 0..tensor.rows().min(256) {
+                let expected = dot_activated(
+                    tensor.quant(),
+                    model.tensor_row(tensor, row),
+                    token_input,
+                    &activation,
+                )
+                .unwrap();
+                let diff = (actual[t * rows + offset + row] - expected).abs();
+                if diff > worst[index].0 {
+                    worst[index] = (diff, row);
+                }
+            }
+        }
+    }
+    println!(
+        "mixed qkv splitk q(Q6_K) worst={:e} at row {} | k(Q8_0) worst={:e} at row {} | v(Q8_0) worst={:e} at row {}",
+        worst[0].0, worst[0].1, worst[1].0, worst[1].1, worst[2].0, worst[2].1
+    );
+    assert!(
+        worst.iter().all(|(diff, _)| *diff < 2e-3),
+        "mixed-quant fused qkv splitk worst={worst:?}"
+    );
+}
+
+/// 多 chunk prefill 的非尾块走 forward_chunk_no_logits（跳过 LM head 与 logits
+/// 回读）：尾块 logits 必须与 1) 单次 forward_chunk、2) 旧路径（所有块都
+/// forward_chunk）在容差内一致且 top-5 相同。
+/// 注意：不同 token 数的 dispatch 形状（Split-K 决策、token tile 数）不同，
+/// 浮点求和顺序随之不同——这与 chunk-vs-tokenwise 的既有现象同源。所以
+/// 1) 用 <=64 token 的 prompt（单 token tile、无 Split-K，两侧形状一致），
+/// 2) 两侧都用相同的 chunk 边界（形状逐 dispatch 一致）。
+#[test]
+#[ignore = "requires a local GGUF and a wgpu adapter"]
+fn forward_chunk_no_logits_matches_single_chunk() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q8_0.gguf").unwrap();
+    let tokenizer = crate::tokenizer::Tokenizer::from_gguf(&model.reader).unwrap();
+    let prompt = tokenizer
+        .apply_chat_template(
+            &[crate::tokenizer::Message::user(
+                "将以下文本翻译为英语，注意只需要输出翻译后的结果，不要额外解释：\n\n今天天气真好，我们一起去公园散步吧。",
+            )],
+            true,
+        )
+        .unwrap();
+    let mut tokens = prompt.clone();
+    while tokens.len() < 320 {
+        tokens.extend_from_slice(&prompt[1..]);
+    }
+    fn top5(logits: &[f32]) -> Vec<usize> {
+        let mut order: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1));
+        order.into_iter().take(5).map(|(index, _)| index).collect()
+    }
+    fn assert_close(label: &str, expected: &[f32], actual: &[f32]) {
+        let max_diff = expected
+            .iter()
+            .zip(actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("{label} max_diff={max_diff:e} top5_ok={}", top5(expected) == top5(actual));
+        assert!(max_diff < 1e-4, "{label} max_diff={max_diff:e}");
+        assert_eq!(top5(expected), top5(actual), "{label} top-5 mismatch");
+    }
+
+    // 1) 前缀 no_logits + 尾块 forward_chunk vs 单次 forward_chunk：60 token
+    //    的 prompt（<=64 保证两侧都只有一个 token tile 且不触发 Split-K，
+    //    dispatch 形状一致）。作用域内最多同时 2 个 backend（每个 1.8B
+    //    全量权重都在 VRAM，4 个并存会 OOM 导致 bind group 失效）。
+    let (baseline, joined) = {
+        let mut single = WgpuBackend::new(&model, 512, None).unwrap();
+        single.reset();
+        let baseline = single.forward_chunk(&model, &tokens[..60], 0).unwrap();
+        let mut split = WgpuBackend::new(&model, 512, None).unwrap();
+        split.reset();
+        split.forward_chunk_no_logits(&model, &tokens[..30], 0).unwrap();
+        let joined = split.forward_chunk(&model, &tokens[30..60], 30).unwrap();
+        (baseline, joined)
+    };
+    assert_close("no_logits(30)+chunk(30) vs chunk(60)", &baseline, &joined);
+
+    // 2) 引擎式多块（>chunk）：非尾块 no_logits + 尾块 forward_chunk，
+    //    与旧路径（所有块都 forward_chunk，仅取尾块 logits）对照；两侧
+    //    chunk 边界相同，逐 dispatch 形状一致，必须几乎逐位一致。
+    //    同一个 backend 跑两轮：reset 只清 position，causal attention 只读
+    //    本轮已重写的 KV 区间，跨轮无残留。
+    let (legacy_logits, engine_logits) = {
+        let mut gpu = WgpuBackend::new(&model, 512, None).unwrap();
+        let chunk = gpu.chunk_size();
+        assert!(tokens.len() > chunk, "prompt must span multiple chunks");
+        gpu.reset();
+        gpu.forward_chunk(&model, &tokens[..chunk], 0).unwrap();
+        let legacy_logits = gpu.forward_chunk(&model, &tokens[chunk..], chunk).unwrap();
+        gpu.reset();
+        gpu.forward_chunk_no_logits(&model, &tokens[..chunk], 0).unwrap();
+        let engine_logits = gpu.forward_chunk(&model, &tokens[chunk..], chunk).unwrap();
+        (legacy_logits, engine_logits)
+    };
+    assert_close(
+        "no_logits+chunk vs legacy chunk+chunk",
+        &legacy_logits,
+        &engine_logits,
+    );
+}

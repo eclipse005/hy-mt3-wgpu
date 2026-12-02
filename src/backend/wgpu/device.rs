@@ -376,7 +376,11 @@ impl WgpuCore {
             },
             cache: None,
         });
-        let max_split_rows = (head_count * head_dim * 3).max(4096);
+        // Split-K plane 布局是 [split_id][token][0..rows)，行数上限只需覆盖单个
+        // linear group：fused QKV 按 K/KV 分组（7B q=4096、k+v=2048），o/down =
+        // hidden_size（4096），因此 2 * head_dim * head_count = 8192 足够，不必
+        // 装下整个 fused 输出（旧值 *3 在 chunk=256 时多花 17 MiB）。
+        let max_split_rows = (head_count * head_dim * 2).max(4096);
         let split_k_scratch = storage_buffer(
             &device,
             "hy-mt3-splitk-scratch",
