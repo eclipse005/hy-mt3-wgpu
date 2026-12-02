@@ -12,8 +12,7 @@ use wgpu::{
 use super::device::{storage_buffer, WgpuCore};
 use super::tiles::{
     DECODE_ROWS_PER_WG, GEMM_K_ROWS, GEMM_K_TOKENS, GEMM_MIN_TOKENS, GEMM_ROWS, GEMM_TOKENS,
-    MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MMVQ_MAX_TOKENS, MMVQ_TOKENS, RG16_DECODE_ROWS_PER_WG,
-    TARGET_SPLIT_K_WGS,
+    MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MMVQ_MAX_TOKENS, MMVQ_TOKENS, TARGET_SPLIT_K_WGS,
 };
 use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
@@ -32,11 +31,7 @@ fn max_weight_chunk(core: &WgpuCore) -> usize {
 fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> usize {
     let groups = core.device.limits().max_compute_workgroups_per_dimension as usize;
     let rows_per_group = if is_rg16(quant, core) {
-        // Q8_0 / Q4_K / Q6_K 的 16 行重排行组：decode / MMVQ 每 workgroup 处理一个 rg16。
-        RG16_DECODE_ROWS_PER_WG as usize
-    } else if (quant == QuantType::IQ2_S && core.iq2s_dp4a)
-        || (quant == QuantType::IQ3_S && core.iq3s_dp4a)
-    {
+        // 5 种 dp4a 格式的 16 行重排行组：decode / MMVQ 每 workgroup 处理一个 rg16。
         DECODE_ROWS_PER_WG as usize
     } else {
         1
@@ -54,12 +49,15 @@ fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> us
     }
 }
 
-/// 走 16 行重排行组（rg16）合并读布局的量化：Q8_0 始终是；Q4_K / Q6_K 在
-/// dp4a 探测通过时是（否则上传原始 GGUF 字节走 generic 标量 kernel）。
+/// 走 16 行重排行组（rg16）合并读布局的量化：Q8_0 始终是；Q4_K / Q6_K /
+/// IQ2_S / IQ3_S 在 dp4a 探测通过时是（否则上传原始 GGUF 字节走 generic 标量
+/// kernel）。
 fn is_rg16(quant: QuantType, core: &WgpuCore) -> bool {
     quant == QuantType::Q8_0
         || (quant == QuantType::Q4_K && core.q4k_dp4a)
         || (quant == QuantType::Q6_K && core.q6k_dp4a)
+        || (quant == QuantType::IQ2_S && core.iq2s_dp4a)
+        || (quant == QuantType::IQ3_S && core.iq3s_dp4a)
 }
 
 #[repr(C)]
@@ -347,58 +345,124 @@ pub(super) fn repack_q6_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Ve
     )
 }
 
-/// IQ3_S 加载期拆两段（均 16 字节对齐，110 B -> 112 B，+1.8%）：
-/// - qs:    每 256 权重 96 B = 6 个 vec4<u32>（[0..64) qs + [64..96) signs）
-/// - scale: 每 256 权重 16 B = 4 个 u32（d_f16、scales[4]、qh[0..4]、qh[4..8]）
+/// IQ3_S 加载期重排成单 buffer 自包含的 rg16 合并读布局（110 B -> 128 B / 行 /
+/// sb，scale 内联进权重 vec4 的第 4 个 u32，kernel 零 weight_scale 全局读，
+/// 一个 warp 恰好读完一个 (rg16, sb, q) 的 512 B）：
+///
+/// ```text
+/// qs:    [rg16][sb][q][lane = r*2 + half] = 每 (rg16, sb, q) 32 个 vec4<u32> = 512 B
+///        （每个 vec4 = [q_lo, q_hi, signs, meta]，覆盖 g = q*2 + half 的 32 个
+///         权重：meta 低字节 = qh、次字节 = ls (1 + 2*nibble)、高半 = d f16）
+/// ```
+///
+/// 不足 16 行的尾部行组补零（meta = 0 -> d/ls 全 0，贡献为零），kernel 的行越界
+/// 守卫会丢弃。scale buffer 为空 -> 绑 core.dummy_u32。
 pub(super) fn repack_iq3_s(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let sbs = cols / 256;
     let src_row_bytes = sbs * 110;
-    let mut qs = vec![0u8; rows * sbs * 96];
-    let mut scales = vec![0u32; rows * sbs * 4];
-    qs.par_chunks_mut(sbs * 96)
-        .zip(scales.par_chunks_mut(sbs * 4))
-        .zip(data.par_chunks(src_row_bytes))
-        .for_each(|((qs_row, sc_row), src_row)| {
-            for sb in 0..sbs {
-                let block = &src_row[sb * 110..(sb + 1) * 110];
-                qs_row[sb * 96..sb * 96 + 64].copy_from_slice(&block[2..66]);
-                qs_row[sb * 96 + 64..sb * 96 + 96].copy_from_slice(&block[74..106]);
-
-                let sc_sb = &mut sc_row[sb * 4..(sb + 1) * 4];
-                sc_sb[0] = u32::from(u16::from_le_bytes([block[0], block[1]]));
-                sc_sb[1] = u32::from_le_bytes(block[106..110].try_into().unwrap());
-                sc_sb[2] = u32::from_le_bytes(block[66..70].try_into().unwrap());
-                sc_sb[3] = u32::from_le_bytes(block[70..74].try_into().unwrap());
+    let row_groups = rows.div_ceil(16);
+    let qs_group_words = sbs * 4 * 128;
+    let mut qs = vec![0u32; row_groups * qs_group_words];
+    // 逐行组并行：输出只依赖自己行组的输入行，结果与串行版逐位一致。
+    qs.par_chunks_mut(qs_group_words)
+        .zip(data.par_chunks(src_row_bytes * 16))
+        .for_each(|(qs_group, src_group)| {
+            let group_rows = src_group.len() / src_row_bytes;
+            for r in 0..group_rows {
+                let src_row = &src_group[r * src_row_bytes..(r + 1) * src_row_bytes];
+                for sb in 0..sbs {
+                    let block = &src_row[sb * 110..(sb + 1) * 110];
+                    let d_f16 = u32::from(u16::from_le_bytes([block[0], block[1]]));
+                    for q in 0..4usize {
+                        for half in 0..2usize {
+                            let g = q * 2 + half;
+                            let q_lo = u32::from_le_bytes(
+                                block[2 + g * 8..2 + g * 8 + 4].try_into().unwrap(),
+                            );
+                            let q_hi = u32::from_le_bytes(
+                                block[2 + g * 8 + 4..2 + g * 8 + 8].try_into().unwrap(),
+                            );
+                            let signs = u32::from_le_bytes(
+                                block[74 + g * 4..74 + g * 4 + 4].try_into().unwrap(),
+                            );
+                            let qh_b = u32::from(block[66 + g]);
+                            let sc_nibble = (block[106 + (g >> 1)] >> ((g & 1) * 4)) & 0x0f;
+                            let ls = 1u32 + 2u32 * u32::from(sc_nibble);
+                            let meta = qh_b | (ls << 8) | (d_f16 << 16);
+                            let at = (sb * 4 + q) * 128 + (r * 2 + half) * 4;
+                            qs_group[at] = q_lo;
+                            qs_group[at + 1] = q_hi;
+                            qs_group[at + 2] = signs;
+                            qs_group[at + 3] = meta;
+                        }
+                    }
+                }
             }
         });
-    (qs, bytemuck::cast_slice(&scales).to_vec())
+    (bytemuck::cast_slice(&qs).to_vec(), Vec::new())
 }
 
-/// IQ2_S 加载期拆两段（82 B -> 84 B，+2.4%）：
-/// - qs:    每 256 权重 64 B = 4 个 vec4<u32>（[0..32) qs + [32..64) signs）
-/// - scale: 每 256 权重 20 B = 5 个 u32（d_f16、qh[0..4]、qh[4..8]、scales[0..4]、scales[4..8]）
+/// IQ2_S 加载期重排成零膨胀的 rg16 合并读布局（82 B -> 84 B / 行 / sb，与旧版
+/// 完全同尺寸）：
+///
+/// ```text
+/// weight: [rg16][sb][q][r_in_16] = 每 (rg16, sb, q) 16 个 vec4<u32> = 256 B
+///         （每行一个 vec4 = [qs(2q), qs(2q+1), signs(2q), signs(2q+1)]；
+///          一个 warp 的 32 lane 读 16 个 vec4，同行 2 lane 广播同一 vec4）
+/// scale:  [rg16][sb][16 个 u32 d][4 x 16 个 u32 qhsc] = 每 (rg16, sb) 320 B
+///         （word r 低半 = d f16；quarter q 的 word = (qh[2q], qh[2q+1],
+///          scales[2q], scales[2q+1]) 四字节打包，GPU 端零字节抽取）
+/// ```
+///
+/// 不足 16 行的尾部行组补零，kernel 的行越界守卫会丢弃。
 pub(super) fn repack_iq2_s(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let sbs = cols / 256;
     let src_row_bytes = sbs * 82;
-    let mut qs = vec![0u8; rows * sbs * 64];
-    let mut scales = vec![0u32; rows * sbs * 5];
-    qs.par_chunks_mut(sbs * 64)
-        .zip(scales.par_chunks_mut(sbs * 5))
-        .zip(data.par_chunks(src_row_bytes))
-        .for_each(|((qs_row, sc_row), src_row)| {
-            for sb in 0..sbs {
-                let block = &src_row[sb * 82..(sb + 1) * 82];
-                qs_row[sb * 64..(sb + 1) * 64].copy_from_slice(&block[2..66]);
-
-                let sc_sb = &mut sc_row[sb * 5..(sb + 1) * 5];
-                sc_sb[0] = u32::from(u16::from_le_bytes([block[0], block[1]]));
-                sc_sb[1] = u32::from_le_bytes(block[66..70].try_into().unwrap());
-                sc_sb[2] = u32::from_le_bytes(block[70..74].try_into().unwrap());
-                sc_sb[3] = u32::from_le_bytes(block[74..78].try_into().unwrap());
-                sc_sb[4] = u32::from_le_bytes(block[78..82].try_into().unwrap());
+    let row_groups = rows.div_ceil(16);
+    let qs_group_words = sbs * 4 * 64;
+    let scale_group_words = sbs * 80;
+    let mut qs = vec![0u32; row_groups * qs_group_words];
+    let mut scales = vec![0u32; row_groups * scale_group_words];
+    // 逐行组并行：输出只依赖自己行组的输入行，结果与串行版逐位一致。
+    qs.par_chunks_mut(qs_group_words)
+        .zip(scales.par_chunks_mut(scale_group_words))
+        .zip(data.par_chunks(src_row_bytes * 16))
+        .for_each(|((qs_group, scale_group), src_group)| {
+            let group_rows = src_group.len() / src_row_bytes;
+            for r in 0..group_rows {
+                let src_row = &src_group[r * src_row_bytes..(r + 1) * src_row_bytes];
+                for sb in 0..sbs {
+                    let block = &src_row[sb * 82..(sb + 1) * 82];
+                    scale_group[sb * 80 + r] =
+                        u32::from(u16::from_le_bytes([block[0], block[1]]));
+                    for q in 0..4usize {
+                        let g0 = q * 2;
+                        let g1 = q * 2 + 1;
+                        let at = (sb * 4 + q) * 64 + r * 4;
+                        qs_group[at] = u32::from_le_bytes(
+                            block[2 + g0 * 4..2 + g0 * 4 + 4].try_into().unwrap(),
+                        );
+                        qs_group[at + 1] = u32::from_le_bytes(
+                            block[2 + g1 * 4..2 + g1 * 4 + 4].try_into().unwrap(),
+                        );
+                        qs_group[at + 2] = u32::from_le_bytes(
+                            block[34 + g0 * 4..34 + g0 * 4 + 4].try_into().unwrap(),
+                        );
+                        qs_group[at + 3] = u32::from_le_bytes(
+                            block[34 + g1 * 4..34 + g1 * 4 + 4].try_into().unwrap(),
+                        );
+                        scale_group[sb * 80 + 16 + q * 16 + r] = u32::from(block[66 + g0])
+                            | (u32::from(block[66 + g1]) << 8)
+                            | (u32::from(block[74 + g0]) << 16)
+                            | (u32::from(block[74 + g1]) << 24);
+                    }
+                }
             }
         });
-    (qs, bytemuck::cast_slice(&scales).to_vec())
+    (
+        bytemuck::cast_slice(&qs).to_vec(),
+        bytemuck::cast_slice(&scales).to_vec(),
+    )
 }
 
 fn round_up(value: usize, align: usize) -> usize {
@@ -460,10 +524,11 @@ impl LinearGroup {
             (sbs * 192, sbs * 80)
         } else if iq3s_fast {
             let sbs = cols / 256;
-            (sbs * 96, sbs * 4)
+            // 自包含单 buffer：scale 内联进权重 vec4，weight_scale 绑 dummy_u32。
+            (sbs * 128, 0)
         } else if iq2s_fast {
             let sbs = cols / 256;
-            (sbs * 64, sbs * 5)
+            (sbs * 64, sbs * 80)
         } else {
             (row_bytes, 0)
         };
@@ -816,11 +881,11 @@ impl LinearGroup {
             .write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_pipeline(pipeline);
-        // Q8_0 / Q4_K / Q6_K 的 16 行重排行组 vs IQ 的 8 行分摊。
+        // 5 种 dp4a 格式统一 16 行重排行组；generic 回退每 workgroup 一行。
         let rows_per_wg = if is_rg16(self.quant, &self.core) {
-            RG16_DECODE_ROWS_PER_WG
-        } else {
             DECODE_ROWS_PER_WG
+        } else {
+            1
         };
         pass.dispatch_workgroups(
             rows.div_ceil(rows_per_wg),
@@ -848,10 +913,6 @@ impl LinearGroup {
                 .expect("linear pipeline"),
         );
         let groups = if is_rg16(chunk.quant, &self.core) {
-            rows.div_ceil(RG16_DECODE_ROWS_PER_WG)
-        } else if (chunk.quant == QuantType::IQ2_S && self.core.iq2s_dp4a)
-            || (chunk.quant == QuantType::IQ3_S && self.core.iq3s_dp4a)
-        {
             rows.div_ceil(DECODE_ROWS_PER_WG)
         } else {
             rows

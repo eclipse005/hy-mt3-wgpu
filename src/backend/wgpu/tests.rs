@@ -1559,35 +1559,16 @@ fn shader_tiles_match_rust() {
         rest[..end].parse().expect("const value")
     }
 
-    // Q8_0 / Q4_K / Q6_K 共用 rg16 decode（16 行 x 16 lane 合并读）；
-    // IQ2_S / IQ3_S 在 Phase 3B 前仍是 8 行 x 32 lane。
+    // 5 种 dp4a 格式（Q8_0 / Q4_K / Q6_K / IQ2_S / IQ3_S）统一 rg16 decode
+    //（16 行 x 16 lane 合并读）。
     for (name, quant) in [
         ("q8", crate::gguf::QuantType::Q8_0),
         ("q4k", crate::gguf::QuantType::Q4_K),
         ("q6k", crate::gguf::QuantType::Q6_K),
-    ] {
-        let decode = super::super::wgpu_shader::shader_source(quant);
-        assert_eq!(
-            wgsl_const(&decode, "ROWS_PER_WG"),
-            super::tiles::RG16_DECODE_ROWS_PER_WG,
-            "{name} decode ROWS_PER_WG"
-        );
-        assert_eq!(
-            wgsl_const(&decode, "LANES_PER_ROW"),
-            super::tiles::RG16_DECODE_LANES_PER_ROW,
-            "{name} decode LANES_PER_ROW"
-        );
-    }
-
-    let gemm = super::super::wgpu_shader::gemm_shader_source();
-    assert_eq!(wgsl_const(&gemm, "GEMM_BM"), super::tiles::GEMM_ROWS);
-    assert_eq!(wgsl_const(&gemm, "GEMM_BT"), super::tiles::GEMM_K_TOKENS);
-
-    for (name, k_quant) in [
         ("iq2s", crate::gguf::QuantType::IQ2_S),
         ("iq3s", crate::gguf::QuantType::IQ3_S),
     ] {
-        let decode = super::super::wgpu_shader::shader_source(k_quant);
+        let decode = super::super::wgpu_shader::shader_source(quant);
         assert_eq!(
             wgsl_const(&decode, "ROWS_PER_WG"),
             super::tiles::DECODE_ROWS_PER_WG,
@@ -1599,6 +1580,11 @@ fn shader_tiles_match_rust() {
             "{name} decode LANES_PER_ROW"
         );
     }
+
+    let gemm = super::super::wgpu_shader::gemm_shader_source();
+    assert_eq!(wgsl_const(&gemm, "GEMM_BM"), super::tiles::GEMM_ROWS);
+    assert_eq!(wgsl_const(&gemm, "GEMM_BT"), super::tiles::GEMM_K_TOKENS);
+
     // K 量化（Q4_K / Q6_K / IQ2_S / IQ3_S）共用 BM=64 x BT=64 的协同装填分块。
     for (name, gemm) in [
         ("q4k", super::super::wgpu_shader::gemm_q4k_shader_source()),
@@ -1620,30 +1606,12 @@ fn shader_tiles_match_rust() {
 
     // Q8_0 与 K 量化共用 BM=64 x BT=64 的协同装填分块。
 
-    // MMVQ：Q8_0 / Q4_K / Q6_K 用 16 行重排行组（16 lane/行）；IQ 沿用
-    // 8 行 x 32 lane 映射，token 分块锁在 tiles::MMVQ_TOKENS。
+    // MMVQ：5 种 dp4a 格式统一 16 行重排行组（16 lane/行），token 分块锁在
+    // tiles::MMVQ_TOKENS。
     for (name, mmvq) in [
         ("q8", super::super::wgpu_shader::mmvq_q8_shader_source()),
         ("q4k", super::super::wgpu_shader::mmvq_q4k_shader_source()),
         ("q6k", super::super::wgpu_shader::mmvq_q6k_shader_source()),
-    ] {
-        assert_eq!(
-            wgsl_const(&mmvq, "ROWS_PER_WG"),
-            super::tiles::RG16_DECODE_ROWS_PER_WG,
-            "{name} mmvq ROWS_PER_WG"
-        );
-        assert_eq!(
-            wgsl_const(&mmvq, "LANES_PER_ROW"),
-            super::tiles::RG16_DECODE_LANES_PER_ROW,
-            "{name} mmvq LANES_PER_ROW"
-        );
-        assert_eq!(
-            wgsl_const(&mmvq, "MMVQ_BT"),
-            super::tiles::MMVQ_TOKENS,
-            "{name} mmvq MMVQ_BT"
-        );
-    }
-    for (name, mmvq) in [
         ("iq2s", super::super::wgpu_shader::mmvq_iq2s_shader_source()),
         ("iq3s", super::super::wgpu_shader::mmvq_iq3s_shader_source()),
     ] {
@@ -1948,9 +1916,15 @@ fn iq_gemm_matches_cpu() {
         ("ffn_gate_iq2s_64", &model.layers[0].gate, 64usize),
         // 70 = 64 + 6：检验 BT=64 尾 tile 的越界 store 守卫 + Split-K。
         ("ffn_gate_iq2s_70", &model.layers[0].gate, 70usize),
+        // 121 = 2 x 64 - 7：双 token tile（第二 tile 57 个有效 token，补零列）；
+        // 132 = 128 + 4：GEMM 主块 + MMVQ 尾拆。
+        ("ffn_gate_iq2s_121", &model.layers[0].gate, 121usize),
+        ("ffn_gate_iq2s_132", &model.layers[0].gate, 132usize),
         ("ffn_down_iq3s", &model.layers[2].down, 2usize),
         ("ffn_down_iq3s_64", &model.layers[2].down, 64usize),
         ("ffn_down_iq3s_70", &model.layers[2].down, 70usize),
+        ("ffn_down_iq3s_121", &model.layers[2].down, 121usize),
+        ("ffn_down_iq3s_132", &model.layers[2].down, 132usize),
     ] {
         let expect_quant = if name.starts_with("ffn_gate") {
             "IQ2_S"
@@ -2367,6 +2341,172 @@ fn k_quant_repack_round_trip() {
     }
     println!("q4k repack round trip (rows={rows}): 权重最大位差={worst}, sb={sbs}");
     assert_eq!(worst, 0, "重排后的权重语义必须与 GGUF 完全一致");
+}
+
+/// IQ2_S / IQ3_S 加载期重排往返验证：把重排后的字节按 GPU kernel 的读法解回去
+///（权重分量 + dot_iq3_s / dot_iq2_s 的 scale 公式），必须和 GGUF 原始 block
+/// 逐位一致。rows=1 验证单行组，rows=19 验证多行组（2 个 rg16）+ 尾部行组补零。
+#[test]
+#[ignore = "requires a local GGUF"]
+fn iq_repack_round_trip() {
+    let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-7B-IQ2.gguf").unwrap();
+
+    // ---- IQ3_S：自包含单 buffer [rg16][sb][q][lane]，vec4 = (q_lo, q_hi, signs, meta) ----
+    let q3 = &model.layers[2].down;
+    assert_eq!(format!("{}", q3.quant()), "IQ3_S");
+    let cols = q3.cols();
+    let sbs = cols / 256;
+    let row_bytes = sbs * 110;
+    let raw_all = model.tensor_data(q3);
+    for rows in [1usize, 19] {
+        let (qs_bytes, sc_bytes) =
+            super::linear::repack_iq3_s(&raw_all[..row_bytes * rows], rows, cols);
+        assert!(sc_bytes.is_empty(), "IQ3_S 必须是自包含单 buffer（scale 内联）");
+        let qs: &[u32] = bytemuck::cast_slice(&qs_bytes);
+        let row_groups = rows.div_ceil(16);
+        assert_eq!(qs.len(), row_groups * sbs * 4 * 128, "qs 长度 rows={rows}");
+
+        let mut worst = 0i32;
+        for r in 0..rows {
+            let rg16 = r / 16;
+            let row_in_wg = r % 16;
+            let src_row = &raw_all[r * row_bytes..(r + 1) * row_bytes];
+            // kernel 的读法：raw = weight[(rg16 * total_q + global_q) * 32 + lane]，
+            // lane = row_in_wg * 2 + half，覆盖 g = q*2 + half 的 32 个权重。
+            let q_group = &qs[(rg16 * sbs * 4) * 128..];
+            for sb in 0..sbs {
+                let block = &src_row[sb * 110..(sb + 1) * 110];
+                let d_f16 = u32::from(u16::from_le_bytes([block[0], block[1]]));
+                for q in 0..4usize {
+                    for half in 0..2usize {
+                        let g = q * 2 + half;
+                        let q_lo =
+                            u32::from_le_bytes(block[2 + g * 8..2 + g * 8 + 4].try_into().unwrap());
+                        let q_hi = u32::from_le_bytes(
+                            block[2 + g * 8 + 4..2 + g * 8 + 8].try_into().unwrap(),
+                        );
+                        let signs = u32::from_le_bytes(
+                            block[74 + g * 4..74 + g * 4 + 4].try_into().unwrap(),
+                        );
+                        // meta 低字节 = qh[g]，次字节 = ls = 1 + 2*nibble
+                        //（dot_iq3_s 的 scale 公式：packed = scales[block64]，
+                        //  half 0/1 取低/高 nibble），高半 = d f16。
+                        let sc_nibble = (block[106 + (g >> 1)] >> ((g & 1) * 4)) & 0x0f;
+                        let meta = u32::from(block[66 + g])
+                            | ((1u32 + 2u32 * u32::from(sc_nibble)) << 8)
+                            | (d_f16 << 16);
+                        let at = (sb * 4 + q) * 128 + (row_in_wg * 2 + half) * 4;
+                        for (i, expect) in [q_lo, q_hi, signs, meta].into_iter().enumerate() {
+                            worst = worst.max((q_group[at + i] ^ expect).count_ones() as i32);
+                        }
+                    }
+                }
+            }
+        }
+        // 补零尾行（row_in_wg >= rows % 16）必须全零（meta=0 -> ls/d 全 0 零贡献）。
+        if rows % 16 != 0 {
+            let last_group = &qs[(rows / 16 * sbs * 4) * 128..];
+            for sb in 0..sbs {
+                for q in 0..4usize {
+                    for lane in (rows % 16) * 2..32usize {
+                        for word in 0..4usize {
+                            assert_eq!(
+                                last_group[(sb * 4 + q) * 128 + lane * 4 + word],
+                                0,
+                                "尾行补零 sb={sb} q={q} lane={lane}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        println!("iq3s repack round trip (rows={rows}): 权重最大位差={worst}, sb={sbs}");
+        assert_eq!(worst, 0, "rows={rows}: 重排后的权重语义必须与 GGUF 完全一致");
+    }
+
+    // ---- IQ2_S：零膨胀 [rg16][sb][q][r_in_16] weight + [rg16][sb] 80 词 scale ----
+    let q2 = &model.layers[0].gate;
+    assert_eq!(format!("{}", q2.quant()), "IQ2_S");
+    let cols = q2.cols();
+    let sbs = cols / 256;
+    let row_bytes = sbs * 82;
+    let raw_all = model.tensor_data(q2);
+    for rows in [1usize, 19] {
+        let (qs_bytes, sc_bytes) =
+            super::linear::repack_iq2_s(&raw_all[..row_bytes * rows], rows, cols);
+        let qs: &[u32] = bytemuck::cast_slice(&qs_bytes);
+        let sc: &[u32] = bytemuck::cast_slice(&sc_bytes);
+        let row_groups = rows.div_ceil(16);
+        assert_eq!(qs.len(), row_groups * sbs * 4 * 64, "qs 长度 rows={rows}");
+        assert_eq!(sc.len(), row_groups * sbs * 80, "scales 长度 rows={rows}");
+
+        let mut worst = 0i32;
+        for r in 0..rows {
+            let rg16 = r / 16;
+            let row_in_wg = r % 16;
+            let src_row = &raw_all[r * row_bytes..(r + 1) * row_bytes];
+            // kernel 的读法：wv = weight[(rg16 * total_q + global_q) * 16 + row_in_wg]
+            // = [qs(2q), qs(2q+1), signs(2q), signs(2q+1)]，half 选中 g = q*2 + half。
+            let q_group = &qs[(rg16 * sbs * 4) * 64..];
+            let sc_group = &sc[(rg16 * sbs) * 80..];
+            for sb in 0..sbs {
+                let block = &src_row[sb * 82..(sb + 1) * 82];
+                // scale_group[sb*80 + r] 低半 = d f16（dot_iq2_s：d * 0.125 * ls）。
+                assert_eq!(
+                    sc_group[sb * 80 + row_in_wg],
+                    u32::from(u16::from_le_bytes([block[0], block[1]])),
+                    "d 搬运 rows={rows}"
+                );
+                for q in 0..4usize {
+                    let g0 = q * 2;
+                    let g1 = q * 2 + 1;
+                    let at = (sb * 4 + q) * 64 + row_in_wg * 4;
+                    for (i, from) in [2 + g0 * 4, 2 + g1 * 4, 34 + g0 * 4, 34 + g1 * 4]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let expect =
+                            u32::from_le_bytes(block[from..from + 4].try_into().unwrap());
+                        worst = worst.max((q_group[at + i] ^ expect).count_ones() as i32);
+                    }
+                    // qhsc：bits 0..7 = qh[g0]，8..15 = qh[g1]，16..23 = scales[g0]，
+                    // 24..31 = scales[g1]（kernel 端 qh_b/sc_b 按 half*8 抽取）。
+                    let expect_qhsc = u32::from(block[66 + g0])
+                        | (u32::from(block[66 + g1]) << 8)
+                        | (u32::from(block[74 + g0]) << 16)
+                        | (u32::from(block[74 + g1]) << 24);
+                    worst = worst.max(
+                        (sc_group[sb * 80 + 16 + q * 16 + row_in_wg] ^ expect_qhsc).count_ones()
+                            as i32,
+                    );
+                }
+            }
+        }
+        // 补零尾行：weight vec4 与 scale 词全部为零。
+        if rows % 16 != 0 {
+            let last_qs = &qs[(rows / 16 * sbs * 4) * 64..];
+            let last_sc = &sc[(rows / 16 * sbs) * 80..];
+            for r_pad in rows % 16..16usize {
+                for sb in 0..sbs {
+                    for q in 0..4usize {
+                        for word in 0..4usize {
+                            assert_eq!(
+                                last_qs[(sb * 4 + q) * 64 + r_pad * 4 + word],
+                                0,
+                                "尾行 weight 补零 sb={sb} q={q}"
+                            );
+                        }
+                    }
+                    assert_eq!(last_sc[sb * 80 + r_pad], 0, "尾行 d 补零");
+                    for q in 0..4usize {
+                        assert_eq!(last_sc[sb * 80 + 16 + q * 16 + r_pad], 0, "尾行 qhsc 补零");
+                    }
+                }
+            }
+        }
+        println!("iq2s repack round trip (rows={rows}): 权重最大位差={worst}, sb={sbs}");
+        assert_eq!(worst, 0, "rows={rows}: 重排后的权重语义必须与 GGUF 完全一致");
+    }
 }
 
 /// Q4_K / Q6_K 两条打包 Q8_K 激活流水线的对拍：d、256 个 int8、以及

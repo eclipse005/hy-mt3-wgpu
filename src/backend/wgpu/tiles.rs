@@ -3,19 +3,15 @@
 //! 这些常量同时出现在 Rust 的 dispatch 计算和 WGSL 的 `const` 声明里，
 //! 两边必须一致，`shader_tiles_match_rust` 测试会解析 shader 源码来锁住这一点。
 
-/// decode kernel：一个 workgroup 处理多少行（shader 里是 `ROWS_PER_WG`）。
-pub(super) const DECODE_ROWS_PER_WG: u32 = 8;
+/// decode / MMVQ kernel：一个 workgroup 处理多少行（shader 里是 `ROWS_PER_WG`）。
+/// 5 种 dp4a 格式（Q8_0 / Q4_K / Q6_K / IQ2_S / IQ3_S）统一 16 行 = 一个重排行组
+/// rg16。
+pub(super) const DECODE_ROWS_PER_WG: u32 = 16;
 
-/// decode kernel：一行由多少 lane 分摊（shader 里是 `LANES_PER_ROW`）。
+/// decode / MMVQ kernel：一行由多少 lane 分摊（shader 里是 `LANES_PER_ROW`），
+/// 每 lane 1 个 vec4 = 16 权重。
 #[allow(dead_code)]
-pub(super) const DECODE_LANES_PER_ROW: u32 = 32;
-
-/// Q8_0 / Q4_K / Q6_K 共用的 rg16 decode / MMVQ kernel：一个 workgroup 处理
-/// 16 行（一个重排行组 rg16），一行由 16 个 lane 摊（每 lane 1 个 vec4 =
-/// 16 权重）；8 个 warp 每轮流式读 8 个连续 (rg16, blk/sb/q)，LDG.128 全合并。
-pub(super) const RG16_DECODE_ROWS_PER_WG: u32 = 16;
-#[allow(dead_code)]
-pub(super) const RG16_DECODE_LANES_PER_ROW: u32 = 16;
+pub(super) const DECODE_LANES_PER_ROW: u32 = 16;
 
 /// prefill GEMM：一个 workgroup 覆盖多少行 / 多少 token（shader 里是 `GEMM_BM` / `GEMM_BT`）。
 /// GEMM_ROWS 仍是窄版 `gemm_shader_source` 的 `GEMM_BM`；GEMM_TOKENS（BT=32 的旧
@@ -38,7 +34,8 @@ pub(super) const GEMM_K_TOKENS: u32 = 64;
 /// 反而更快。
 pub(super) const GEMM_MIN_TOKENS: u32 = 8;
 
-/// 小批量多 token kernel（MMVQ）：每 workgroup 8 行 x 最多 8 token，权重只读一遍。
+/// 小批量多 token kernel（MMVQ）：每 workgroup 16 行（一个重排行组 rg16）
+/// x 最多 8 token，权重只读一遍。
 pub(super) const MMVQ_TOKENS: u32 = 8;
 /// 小于等于该 token 数（或 GEMM 主块之后剩余 1..=MMVQ_MAX_TOKENS 个尾 token）走 MMVQ。
 pub(super) const MMVQ_MAX_TOKENS: u32 = 16;
