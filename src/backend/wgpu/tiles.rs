@@ -10,6 +10,12 @@ pub(super) const DECODE_ROWS_PER_WG: u32 = 8;
 #[allow(dead_code)]
 pub(super) const DECODE_LANES_PER_ROW: u32 = 32;
 
+/// Q8_0 专用 decode / MMVQ kernel：一个 workgroup 处理 16 行（一个重排行组
+/// rg16），一行由 16 个 lane 摊（每 lane 1 个 vec4 = 16 权重）。
+pub(super) const Q8_DECODE_ROWS_PER_WG: u32 = 16;
+#[allow(dead_code)]
+pub(super) const Q8_DECODE_LANES_PER_ROW: u32 = 16;
+
 /// prefill GEMM：一个 workgroup 覆盖多少行 / 多少 token（shader 里是 `GEMM_BM` / `GEMM_BT`）。
 /// GEMM_ROWS 仍是窄版 `gemm_shader_source` 的 `GEMM_BM`；GEMM_TOKENS（BT=32 的旧
 /// 分块，已无 shader 对应）只剩派生用途：GEMM_TOKENS*2 = 64 是 allow_split_k 的
@@ -35,14 +41,6 @@ pub(super) const GEMM_MIN_TOKENS: u32 = 8;
 pub(super) const MMVQ_TOKENS: u32 = 8;
 /// 小于等于该 token 数（或 GEMM 主块之后剩余 1..=MMVQ_MAX_TOKENS 个尾 token）走 MMVQ。
 pub(super) const MMVQ_MAX_TOKENS: u32 = 16;
-
-/// 宽变体 GEMM 的行数（shader 里是 `gemm_wide_shader_source` 的 `GEMM_BM`；
-/// token 分块同样是 GEMM_K_TOKENS）。
-pub(super) const GEMM_WIDE_ROWS: u32 = 128;
-
-/// 期望至少凑出这么多 workgroup 才值得用大行块，
-/// 否则大行块会把并发度压到低于一波（与具体 GPU 的 SM 数无关的保守下限）。
-pub(super) const MIN_WORKGROUPS: u32 = 64;
 
 /// Split-K 参数：当单次 GEMM 的 workgroup 数低于目标并发度时，按 K 维切分
 /// （最多 MAX_SPLIT_K 段，每段至少 MIN_PAIRS_PER_SPLIT 对块 = 1024 列），再用轻量

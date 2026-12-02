@@ -8,7 +8,9 @@ use super::backend::WgpuBackend;
 use super::device::{storage_buffer, OpParams, WgpuCore};
 use super::linear::WgpuLinear;
 use crate::backend::cpu;
-use crate::backend::quant::{dot_activated, quantize_activation, Q8_0Block, Q8_KBlock, QuantActivation};
+use crate::backend::quant::{
+    dot_activated, quantize_activation, Q8_0Block, Q8_KBlock, QuantActivation,
+};
 use crate::backend::{Backend, CpuBackend};
 use crate::model::HunyuanDense;
 
@@ -689,7 +691,7 @@ fn forward_chunk_matches_cpu() {
 #[ignore = "requires a local GGUF and a wgpu adapter"]
 fn q8_gemm_matches_cpu() {
     let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q8_0.gguf").unwrap();
-    // tokens=2 低于 GEMM_MIN_TOKENS：覆盖 decode 回退路径。
+    // tokens=2 低于 GEMM_MIN_TOKENS：覆盖 decode 回退路径（含 token_embd）。
     for (name, tensor) in [
         ("attn_q", &model.layers[0].q),
         ("ffn_gate", &model.layers[0].gate),
@@ -699,14 +701,17 @@ fn q8_gemm_matches_cpu() {
         q8_gemm_case(&model, name, tensor, 2, 32);
     }
     q8_gemm_fused_case(&model);
-    // tokens=70：非 64 倍数，第二个 token tile 只有 6 个有效 token；
-    // attn_q / ffn_down 走 narrow + Split-K，ffn_gate 走 wide 128x64。
-    for (name, tensor) in [
-        ("attn_q", &model.layers[0].q),
-        ("ffn_gate", &model.layers[0].gate),
-        ("ffn_down", &model.layers[0].down),
-    ] {
-        q8_gemm_case(&model, name, tensor, 70, 128);
+    // 40：单 token tile GEMM（24 个补零列）；70：GEMM 主块 + 6-token MMVQ 尾拆；
+    // 121：两个 token tile（第二 tile 57 个有效 token，补零列 padding）；
+    // 132：双 tile GEMM 主块（可能 Split-K）+ 4-token MMVQ 尾拆。
+    for tokens in [40usize, 70, 121, 132] {
+        for (name, tensor) in [
+            ("attn_q", &model.layers[0].q),
+            ("ffn_gate", &model.layers[0].gate),
+            ("ffn_down", &model.layers[0].down),
+        ] {
+            q8_gemm_case(&model, name, tensor, tokens, 192);
+        }
     }
 }
 
@@ -1511,10 +1516,6 @@ fn shader_sources_validate() {
         ),
         ("gemm", super::super::wgpu_shader::gemm_shader_source()),
         (
-            "gemm_wide",
-            super::super::wgpu_shader::gemm_wide_shader_source(),
-        ),
-        (
             "reduce_splitk",
             super::super::wgpu_shader::reduce_splitk_shader_source(),
         ),
@@ -1561,11 +1562,11 @@ fn shader_tiles_match_rust() {
     let decode = super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0);
     assert_eq!(
         wgsl_const(&decode, "ROWS_PER_WG"),
-        super::tiles::DECODE_ROWS_PER_WG
+        super::tiles::Q8_DECODE_ROWS_PER_WG
     );
     assert_eq!(
         wgsl_const(&decode, "LANES_PER_ROW"),
-        super::tiles::DECODE_LANES_PER_ROW
+        super::tiles::Q8_DECODE_LANES_PER_ROW
     );
 
     let gemm = super::super::wgpu_shader::gemm_shader_source();
@@ -1607,15 +1608,29 @@ fn shader_tiles_match_rust() {
         );
     }
 
-    // Q8_0 与 K 量化共用 BT=64 的协同装填分块；宽版只是行块翻倍（128 行）。
-    let wide = super::super::wgpu_shader::gemm_wide_shader_source();
-    assert_eq!(wgsl_const(&wide, "GEMM_BM"), super::tiles::GEMM_WIDE_ROWS);
-    assert_eq!(wgsl_const(&wide, "GEMM_BT"), super::tiles::GEMM_K_TOKENS);
+    // Q8_0 与 K 量化共用 BM=64 x BT=64 的协同装填分块。
 
-    // MMVQ（多 token 小批量）：8 行 x 32 lane x 最多 8 token，与 decode kernel
-    // 同一套行/lane 映射，token 分块锁在 tiles::MMVQ_TOKENS。
+    // MMVQ：Q8_0 用 16 行重排行组（16 lane/行）；K/IQ 沿用 8 行 x 32 lane 映射，
+    // token 分块锁在 tiles::MMVQ_TOKENS。
+    {
+        let mmvq = super::super::wgpu_shader::mmvq_q8_shader_source();
+        assert_eq!(
+            wgsl_const(&mmvq, "ROWS_PER_WG"),
+            super::tiles::Q8_DECODE_ROWS_PER_WG,
+            "q8 mmvq ROWS_PER_WG"
+        );
+        assert_eq!(
+            wgsl_const(&mmvq, "LANES_PER_ROW"),
+            super::tiles::Q8_DECODE_LANES_PER_ROW,
+            "q8 mmvq LANES_PER_ROW"
+        );
+        assert_eq!(
+            wgsl_const(&mmvq, "MMVQ_BT"),
+            super::tiles::MMVQ_TOKENS,
+            "q8 mmvq MMVQ_BT"
+        );
+    }
     for (name, mmvq) in [
-        ("q8", super::super::wgpu_shader::mmvq_q8_shader_source()),
         ("q4k", super::super::wgpu_shader::mmvq_q4k_shader_source()),
         ("q6k", super::super::wgpu_shader::mmvq_q6k_shader_source()),
         ("iq2s", super::super::wgpu_shader::mmvq_iq2s_shader_source()),
@@ -2058,7 +2073,13 @@ fn mmvq_and_tail_split_matches_cpu() {
             None
         };
         let gpu_q8k = if quant != crate::gguf::QuantType::Q8_0 {
-            Some(q8_k_gpu_activation(&core, &input_buffer, quant, cols, tokens))
+            Some(q8_k_gpu_activation(
+                &core,
+                &input_buffer,
+                quant,
+                cols,
+                tokens,
+            ))
         } else {
             None
         };
@@ -2095,9 +2116,13 @@ fn mmvq_and_tail_split_matches_cpu() {
                 QuantActivation::Q8_K(gpu_q8k.as_ref().unwrap()[t].clone())
             };
             for row in 0..rows.min(256) {
-                let expected =
-                    dot_activated(quant, model.tensor_row(tensor, row), token_input, &activation)
-                        .unwrap();
+                let expected = dot_activated(
+                    quant,
+                    model.tensor_row(tensor, row),
+                    token_input,
+                    &activation,
+                )
+                .unwrap();
                 per_token[t] = per_token[t].max((actual[t * rows + row] - expected).abs());
             }
         }
@@ -2138,8 +2163,8 @@ fn mmvq_and_tail_split_matches_cpu() {
         for tokens in [4usize, 8, 11] {
             check_case(&model, q, "mmvq q8 attn_q", tokens);
         }
-        // attn_q 主块走 narrow + Split-K、ffn_gate 主块走 wide 128x64：两条
-        // GEMM 路径各配一次 MMVQ 尾拆分。
+        // attn_q / ffn_gate 主块都走 BK=32 GEMM（小行块配 Split-K）：
+        // 两条 GEMM 路径各配一次 MMVQ 尾拆分。
         for tokens in [70usize, 132] {
             check_case(&model, q, "tail q8 attn_q", tokens);
             check_case(&model, gate, "tail q8 ffn_gate", tokens);
@@ -2511,7 +2536,10 @@ fn forward_chunk_no_logits_matches_single_chunk() {
             .zip(actual)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        println!("{label} max_diff={max_diff:e} top5_ok={}", top5(expected) == top5(actual));
+        println!(
+            "{label} max_diff={max_diff:e} top5_ok={}",
+            top5(expected) == top5(actual)
+        );
         assert!(max_diff < 1e-4, "{label} max_diff={max_diff:e}");
         assert_eq!(top5(expected), top5(actual), "{label} top-5 mismatch");
     }
@@ -2526,7 +2554,9 @@ fn forward_chunk_no_logits_matches_single_chunk() {
         let baseline = single.forward_chunk(&model, &tokens[..60], 0).unwrap();
         let mut split = WgpuBackend::new(&model, 512, None).unwrap();
         split.reset();
-        split.forward_chunk_no_logits(&model, &tokens[..30], 0).unwrap();
+        split
+            .forward_chunk_no_logits(&model, &tokens[..30], 0)
+            .unwrap();
         let joined = split.forward_chunk(&model, &tokens[30..60], 30).unwrap();
         (baseline, joined)
     };
@@ -2545,7 +2575,8 @@ fn forward_chunk_no_logits_matches_single_chunk() {
         gpu.forward_chunk(&model, &tokens[..chunk], 0).unwrap();
         let legacy_logits = gpu.forward_chunk(&model, &tokens[chunk..], chunk).unwrap();
         gpu.reset();
-        gpu.forward_chunk_no_logits(&model, &tokens[..chunk], 0).unwrap();
+        gpu.forward_chunk_no_logits(&model, &tokens[..chunk], 0)
+            .unwrap();
         let engine_logits = gpu.forward_chunk(&model, &tokens[chunk..], chunk).unwrap();
         (legacy_logits, engine_logits)
     };
@@ -2555,4 +2586,3 @@ fn forward_chunk_no_logits_matches_single_chunk() {
         &engine_logits,
     );
 }
-

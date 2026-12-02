@@ -98,7 +98,6 @@ pub(super) struct WgpuCore {
     pub(super) iq2s_dp4a: bool,
     pub(super) iq3s_dp4a: bool,
     pub(super) gemm_pipeline: Option<ComputePipeline>,
-    pub(super) gemm_wide_pipeline: Option<ComputePipeline>,
     pub(super) gemm_q4k_pipeline: Option<ComputePipeline>,
     pub(super) gemm_q6k_pipeline: Option<ComputePipeline>,
     pub(super) gemm_iq2s_pipeline: Option<ComputePipeline>,
@@ -302,25 +301,18 @@ impl WgpuCore {
         } else {
             None
         };
-        let gemm_wide_pipeline = if gemm_pipeline.is_some() {
-            try_pipeline(
-                &device,
-                &linear_pipeline_layout,
-                "hy-mt3-gemm-wide-pipeline",
-                &wgpu_shader::gemm_wide_shader_source(),
-                "linear_q8_gemm_wide",
-            )
-        } else {
-            None
-        };
 
         let gemm_q4k_pipeline = if q4k_dp4a {
-            try_pipeline(
+            // 旧 Q4_K GEMM（acc + sb_acc + sb_min）寄存器贴近占用率悬崖，关闭
+            // bounds check 会让驱动调度器多活寄存器触发溢出；保持 checked 直到
+            // 下一阶段重构为精简寄存器的 WG=128 双缓冲 kernel。
+            try_pipeline_with_checks(
                 &device,
                 &linear_pipeline_layout,
                 "hy-mt3-gemm-q4k-pipeline",
                 &wgpu_shader::gemm_q4k_shader_source(),
                 "linear_q4k_gemm",
+                true,
             )
         } else {
             None
@@ -424,10 +416,11 @@ impl WgpuCore {
             bind_group_layouts: &[Some(&reduce_layout)],
             immediate_size: 0,
         });
-        let reduce_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("hy-mt3-reduce-shader"),
-            source: ShaderSource::Wgsl(wgpu_shader::reduce_splitk_shader_source().into()),
-        });
+        let reduce_module = create_shader_module(
+            &device,
+            "hy-mt3-reduce-shader",
+            &wgpu_shader::reduce_splitk_shader_source(),
+        );
         let reduce_pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("hy-mt3-reduce-pipeline"),
             layout: Some(&reduce_pipeline_layout),
@@ -467,22 +460,20 @@ impl WgpuCore {
             QuantType::IQ2_S,
             QuantType::IQ3_S,
         ] {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("hy-mt3-activation-shader"),
-                source: ShaderSource::Wgsl(
-                    wgpu_activation::shader_source_for(
-                        quant,
-                        match quant {
-                            QuantType::Q4_K => q4k_dp4a,
-                            QuantType::Q6_K => q6k_dp4a,
-                            QuantType::IQ2_S => iq2s_dp4a,
-                            QuantType::IQ3_S => iq3s_dp4a,
-                            _ => false,
-                        },
-                    )
-                    .into(),
+            let module = create_shader_module(
+                &device,
+                "hy-mt3-activation-shader",
+                &wgpu_activation::shader_source_for(
+                    quant,
+                    match quant {
+                        QuantType::Q4_K => q4k_dp4a,
+                        QuantType::Q6_K => q6k_dp4a,
+                        QuantType::IQ2_S => iq2s_dp4a,
+                        QuantType::IQ3_S => iq3s_dp4a,
+                        _ => false,
+                    },
                 ),
-            });
+            );
             let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
                 label: Some("hy-mt3-activation-pipeline"),
                 layout: Some(&activation_pipeline_layout),
@@ -500,10 +491,8 @@ impl WgpuCore {
             bind_group_layouts: &[Some(&ops_layout)],
             immediate_size: 0,
         });
-        let ops_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("hy-mt3-ops-shader"),
-            source: ShaderSource::Wgsl(wgpu_ops::shader_source().into()),
-        });
+        let ops_module =
+            create_shader_module(&device, "hy-mt3-ops-shader", &wgpu_ops::shader_source());
         let mut ops_pipelines = HashMap::new();
         for entry in [
             "rms_norm",
@@ -607,7 +596,6 @@ impl WgpuCore {
             iq2s_dp4a,
             iq3s_dp4a,
             gemm_pipeline,
-            gemm_wide_pipeline,
             gemm_q4k_pipeline,
             gemm_q6k_pipeline,
             gemm_iq2s_pipeline,
@@ -753,6 +741,24 @@ pub(super) fn storage_layout(
     })
 }
 
+/// 创建 shader module：默认关掉 wgpu 的运行时检查（越界 / 未初始化等防御性
+/// 代码会拖累 Inner loop 的寄存器分配与指令调度），`HY_CHECKED_SHADERS=1` 时
+/// 恢复完整检查用于调试。
+fn create_shader_module(device: &Device, label: &str, source: &str) -> wgpu::ShaderModule {
+    let desc = wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: ShaderSource::Wgsl(source.to_string().into()),
+    };
+    if std::env::var_os("HY_CHECKED_SHADERS").is_some() {
+        device.create_shader_module(desc)
+    } else {
+        // SAFETY: all internal WGSL compute kernels explicitly guard buffer/smem indices,
+        // have bounded finite loops, and non-zero divisors. Set HY_CHECKED_SHADERS=1 to
+        // re-enable wgpu runtime checks during debugging.
+        unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+    }
+}
+
 /// 尽力把一个 compute pipeline 真的建出来（失败返回 None 让调用方回退）。设备/驱动不支持某个扩展时，wgpu 只在
 /// 验证阶段报错，所以用 error scope 捕获，失败就返回 None 让调用方回退。
 fn try_pipeline(
@@ -762,11 +768,26 @@ fn try_pipeline(
     source: &str,
     entry: &str,
 ) -> Option<ComputePipeline> {
+    try_pipeline_with_checks(device, layout, label, source, entry, false)
+}
+
+fn try_pipeline_with_checks(
+    device: &Device,
+    layout: &wgpu::PipelineLayout,
+    label: &str,
+    source: &str,
+    entry: &str,
+    force_checked: bool,
+) -> Option<ComputePipeline> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: ShaderSource::Wgsl(source.to_string().into()),
-    });
+    let module = if force_checked {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: ShaderSource::Wgsl(source.to_string().into()),
+        })
+    } else {
+        create_shader_module(device, label, source)
+    };
     let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(layout),

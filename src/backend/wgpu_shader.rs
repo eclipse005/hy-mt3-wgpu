@@ -44,6 +44,12 @@ const Q8_COMMON: &str = r#"    struct Params {
              + dot4I8Packed(w.z, x.z) + dot4I8Packed(w.w, x.w);
     }
 
+    // 一个 32-权重 block（2 个 vec4）与对应激活的点积：嵌套左结合的
+    // dot4I8Packed 求和，标量回退 shader 的 dot4I8Packed->dot4i8 替换自动覆盖。
+    fn dot8(wa: vec4<u32>, wb: vec4<u32>, xa: vec4<u32>, xb: vec4<u32>) -> i32 {
+        return dot4(wa, xa) + dot4(wb, xb);
+    }
+
     fn unpack_i16_lo(w: u32) -> i32 {
         return extractBits(bitcast<i32>(w), 0u, 16u);
     }
@@ -91,27 +97,27 @@ const Q8_COMMON: &str = r#"    struct Params {
     }"#;
 
 const Q8_DECODE: &str = r#"
-    const ROWS_PER_WG: u32 = 8u;
-    const LANES_PER_ROW: u32 = 32u;
+    // 16 行 = 一个重排行组 rg16；一行 16 lane（每 lane 1 个 vec4 = 16 权重），
+    // 一个 warp 的 32 lane 覆盖整行组的一个 block，8 个 warp 每轮流式读 8 个
+    // 连续 (rg16, blk)（每 warp 512 B 连续，LDG.128 全合并）。
+    const ROWS_PER_WG: u32 = 16u;
+    const LANES_PER_ROW: u32 = 16u;
     const TILE_BLOCKS: u32 = 64u;
     var<workgroup> x_smem: array<vec4<u32>, 192>;
 
-    // 2 个 lane 摊一个 32 权重 block（各 1 个 vec4 = 16 个权重），warp 一轮 16 块。
     @compute @workgroup_size(256, 1, 1)
     fn linear_q8_dp4a(
         @builtin(workgroup_id) group: vec3<u32>,
         @builtin(local_invocation_index) lid: u32,
     ) {
-        let row_in_wg = lid / LANES_PER_ROW;
-        let lane = lid % LANES_PER_ROW;
-        let row = group.x * ROWS_PER_WG + row_in_wg;
+        let warp = lid / 32u;
+        let lane = lid % 32u;
+        let row_in_wg = lane >> 1u;
+        let word_half = lane & 1u;
+        let rg16 = group.x;
+        let row = rg16 * ROWS_PER_WG + row_in_wg;
         let valid = row < params.rows;
         let total_blocks = params.cols / 32u;
-        let num_pairs = (total_blocks + 1u) / 2u;
-        let blk_slot = lane >> 1u;
-        let word_half = lane & 1u;
-        let qs_row = row * (num_pairs * 4u);
-        let scale_row = row * params.scales_stride;
         let act_base = group.y * (params.act_stride / 4u);
 
         var acc = 0.0;
@@ -124,13 +130,11 @@ const Q8_DECODE: &str = r#"
             }
             workgroupBarrier();
             if (valid) {
-                for (var local_blk = blk_slot; local_blk < tile_blocks; local_blk += 16u) {
+                for (var local_blk = warp; local_blk < tile_blocks; local_blk += 8u) {
                     let global_blk = tile_start + local_blk;
-                    let pair = global_blk >> 1u;
-                    let hi = global_blk & 1u;
-                    let s = unpack2x16float(weight_scale[scale_row + pair]);
-                    let d_w = select(s.x, s.y, hi == 1u);
-                    let w = weight[qs_row + hi * (num_pairs * 2u) + pair * 2u + word_half];
+                    let w = weight[(rg16 * total_blocks + global_blk) * 32u + lane];
+                    let sc = unpack2x16float(weight_scale[(rg16 * total_blocks + global_blk) * 8u + (row_in_wg >> 1u)]);
+                    let d_w = select(sc.x, sc.y, (row_in_wg & 1u) == 1u);
                     let x = x_smem[local_blk * ACT_VEC4_PER_BLOCK + 1u + word_half];
                     let d_x = bitcast<f32>(x_smem[local_blk * ACT_VEC4_PER_BLOCK].x);
                     acc += f32(dot4(w, x)) * (d_w * d_x);
@@ -139,365 +143,269 @@ const Q8_DECODE: &str = r#"
             workgroupBarrier();
         }
 
-        partial[lid] = acc;
+        // 16 路归约：每行的 16 个部分和（8 warp x 2 half）落在 partial 的连续
+        // 16 个 slot，树形求和（stride 8/4/2/1）。
+        partial[row_in_wg * 16u + warp * 2u + word_half] = acc;
         workgroupBarrier();
-        for (var stride = 16u; stride > 0u; stride >>= 1u) {
-            if (lane < stride) { partial[lid] += partial[lid + stride]; }
+        let r_red = lid / 16u;
+        let t_red = lid % 16u;
+        for (var stride = 8u; stride > 0u; stride >>= 1u) {
+            if (t_red < stride) { partial[lid] += partial[lid + stride]; }
             workgroupBarrier();
         }
-        if (valid && lane == 0u) {
-            output[group.y * params.out_stride + params.row_offset + row] = bitcast<u32>(partial[lid]);
+        let out_row = group.x * ROWS_PER_WG + r_red;
+        if (t_red == 0u && out_row < params.rows) {
+            output[group.y * params.out_stride + params.row_offset + out_row] = bitcast<u32>(partial[lid]);
         }
     }"#;
 
-/// 生成 Q8_0 GEMM 一个 pair 的计算相（装填 barrier 之后）。
-/// 一个 pair = 2 个 32-权重 block（b = 0/1，各占 2 个 vec4<u32>），block 级 f32
-/// scale 存于 w_d_smem / x_d_smem 的 `[idx * 2 + b]`。`rows`：每线程行数；
-/// `w_stride`：w_smem 的转置行距（窄版 66、宽版 130）。`immediate`：宽版传 true，
-/// 每个 vec4 立即乘 scale 进 acc（同一时刻只活 1 个 i32 p，寄存器更省）；窄版传
-/// false，i32 p 累加器跨同一 block 的 2 个 vec4 合并后一次乘 scale（与 K/IQ 同构）。
-fn push_q8_gemm_compute(s: &mut String, rows: u32, w_stride: u32, immediate: bool) {
-    for b in 0..2u32 {
-        let v4a = b * 2;
-        let v4b = v4a + 1;
-        let dx = (0..4)
-            .map(|t| format!("x_d_smem[lt{t} * 2u + {b}u]"))
-            .collect::<Vec<_>>()
-            .join(", ");
+/// 生成 BK=32 双缓冲 GEMM 的计算相：从 cur buffer 读 4 行 x 2 v4 的权重与 8 个
+/// 交错 token 的激活，dot8 结果按块 scale 累加进 8 个 vec4<f32> 累加器
+/// （acc{0..3}_lo = token t0..t3，acc{0..3}_hi = token t4..t7）。行 / 列下标只用
+/// lr0 / lt0 加常数偏移，编译器可全部折叠进立即数。
+fn push_q8_gemm_bk32_compute(s: &mut String) {
+    for r in 0..4u32 {
         writeln!(
             s,
-            "                {{
-                    let dx = vec4<f32>({dx});"
+            "                let wd{r} = w_d_smem[cur_sd + lr0 + {r}u];"
         )
         .unwrap();
-        if immediate {
-            for v4 in [v4a, v4b] {
-                writeln!(s, "                    {{").unwrap();
-                for t in 0..4 {
-                    writeln!(
-                        s,
-                        "                        let xv{t} = x_smem[{v4}u * 66u + lt{t}];"
-                    )
-                    .unwrap();
-                }
-                for r in 0..rows {
-                    writeln!(
-                        s,
-                        "                        let wv{r} = w_smem[{v4}u * {w_stride}u + lr{r}];
-                        acc{r} += vec4<f32>(vec4<i32>(dot4(wv{r}, xv0), dot4(wv{r}, xv1), dot4(wv{r}, xv2), dot4(wv{r}, xv3))) * (w_d_smem[lr{r} * 2u + {b}u] * dx);"
-                    )
-                    .unwrap();
-                }
-                writeln!(s, "                    }}").unwrap();
-            }
-        } else {
-            for r in 0..rows {
-                writeln!(s, "                    var p{r} = vec4<i32>(0);").unwrap();
-            }
-            for v4 in [v4a, v4b] {
-                writeln!(s, "                    {{").unwrap();
-                for t in 0..4 {
-                    writeln!(
-                        s,
-                        "                        let xv{t} = x_smem[{v4}u * 66u + lt{t}];"
-                    )
-                    .unwrap();
-                }
-                for r in 0..rows {
-                    writeln!(
-                        s,
-                        "                        let wv{r} = w_smem[{v4}u * {w_stride}u + lr{r}];
-                        p{r} += vec4<i32>(dot4(wv{r}, xv0), dot4(wv{r}, xv1), dot4(wv{r}, xv2), dot4(wv{r}, xv3));"
-                    )
-                    .unwrap();
-                }
-                writeln!(s, "                    }}").unwrap();
-            }
-            for r in 0..rows {
-                writeln!(
-                    s,
-                    "                    acc{r} += vec4<f32>(p{r}) * (w_d_smem[lr{r} * 2u + {b}u] * dx);"
-                )
-                .unwrap();
-            }
+    }
+    for r in 0..4u32 {
+        writeln!(
+            s,
+            "                let wa{r} = w_smem[cur_sm + lr0 + {r}u];"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "                let wb{r} = w_smem[cur_sm + 66u + lr0 + {r}u];"
+        )
+        .unwrap();
+    }
+    const COMPS: [&str; 4] = ["x", "y", "z", "w"];
+    for t in 0..8u32 {
+        let off = t * 8;
+        writeln!(s, "                {{").unwrap();
+        writeln!(
+            s,
+            "                    let xa = x_smem[cur_sm + lt0 + {off}u];"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "                    let xb = x_smem[cur_sm + 66u + lt0 + {off}u];"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "                    let dx = x_d_smem[cur_sd + lt0 + {off}u];"
+        )
+        .unwrap();
+        for r in 0..4u32 {
+            let (acc, comp) = if t < 4 {
+                (format!("acc{r}_lo"), COMPS[t as usize])
+            } else {
+                (format!("acc{r}_hi"), COMPS[(t - 4) as usize])
+            };
+            writeln!(
+                s,
+                "                    {acc}.{comp} = fma(f32(dot8(wa{r}, wb{r}, xa, xb)), wd{r} * dx, {acc}.{comp});"
+            )
+            .unwrap();
         }
         writeln!(s, "                }}").unwrap();
     }
 }
 
-/// 生成 Q8_0 GEMM 的写回段：每线程 `rows` 行 x 4 个交错 token，行 / token 越界
-/// 全部由守卫丢弃（kernel 没有 early return，任何线程都要走到这里）。
-fn push_q8_gemm_stores(s: &mut String, rows: u32) {
+/// BK=32 GEMM 的写回段：每线程 4 行 x 8 个交错 token（t{0..7} = lt0 + t*8），
+/// 行 / token 越界全部由守卫丢弃。row0 与 t0..t7 在 K 循环之后才物化——K 循环
+/// 内只用常数偏移表达式，避免整个循环背着 18 个多余活寄存器。
+fn push_q8_gemm_bk32_stores(s: &mut String) {
     s.push_str(
-        r#"        let split_row_base = split_id * params.split_plane + params.row_offset + row0;
+        r#"        let row0 = group.y * GEMM_BM + lr0;
+        let split_row_base = split_id * params.split_plane + params.row_offset + row0;
+        let t0 = wg_tok + lt0;
+        let t1 = t0 + 8u;
+        let t2 = t0 + 16u;
+        let t3 = t0 + 24u;
+        let t4 = t0 + 32u;
+        let t5 = t0 + 40u;
+        let t6 = t0 + 48u;
+        let t7 = t0 + 56u;
         let tok_ok0 = t0 < params.tokens;
         let tok_ok1 = t1 < params.tokens;
         let tok_ok2 = t2 < params.tokens;
         let tok_ok3 = t3 < params.tokens;
+        let tok_ok4 = t4 < params.tokens;
+        let tok_ok5 = t5 < params.tokens;
+        let tok_ok6 = t6 < params.tokens;
+        let tok_ok7 = t7 < params.tokens;
 "#,
     );
-    for r in 0..rows {
+    for r in 0..4u32 {
         writeln!(
             s,
             "        if (row0 + {r}u < params.rows) {{
-            if (tok_ok0) {{ output[split_row_base + t0 * params.out_stride + {r}u] = bitcast<u32>(acc{r}.x); }}
-            if (tok_ok1) {{ output[split_row_base + t1 * params.out_stride + {r}u] = bitcast<u32>(acc{r}.y); }}
-            if (tok_ok2) {{ output[split_row_base + t2 * params.out_stride + {r}u] = bitcast<u32>(acc{r}.z); }}
-            if (tok_ok3) {{ output[split_row_base + t3 * params.out_stride + {r}u] = bitcast<u32>(acc{r}.w); }}
+            if (tok_ok0) {{ output[split_row_base + t0 * params.out_stride + {r}u] = bitcast<u32>(acc{r}_lo.x); }}
+            if (tok_ok1) {{ output[split_row_base + t1 * params.out_stride + {r}u] = bitcast<u32>(acc{r}_lo.y); }}
+            if (tok_ok2) {{ output[split_row_base + t2 * params.out_stride + {r}u] = bitcast<u32>(acc{r}_lo.z); }}
+            if (tok_ok3) {{ output[split_row_base + t3 * params.out_stride + {r}u] = bitcast<u32>(acc{r}_lo.w); }}
+            if (tok_ok4) {{ output[split_row_base + t4 * params.out_stride + {r}u] = bitcast<u32>(acc{r}_hi.x); }}
+            if (tok_ok5) {{ output[split_row_base + t5 * params.out_stride + {r}u] = bitcast<u32>(acc{r}_hi.y); }}
+            if (tok_ok6) {{ output[split_row_base + t6 * params.out_stride + {r}u] = bitcast<u32>(acc{r}_hi.z); }}
+            if (tok_ok7) {{ output[split_row_base + t7 * params.out_stride + {r}u] = bitcast<u32>(acc{r}_hi.w); }}
         }}"
         )
         .unwrap();
     }
 }
 
-/// Q8_0 prefill GEMM（窄版）：BM=64 x BT=64（BK=64 = 一对两个 32-权重 block），
-/// @workgroup_size(256, 1, 1)，转置 [v4][idx] 共享内存布局全程 STS.128/LDS.128。
-/// BT=64 让 121~128 token 的 prefill 从 4 次全量 VRAM 权重扫描降到 2 次
-/// （1.8B 的 gate_up 权重 5.8 GB，远超 2 MB L2）。
+/// Q8_0 prefill GEMM：BM=64 x BT=64，BK=32（单个 32-权重 block），WG=128（4
+/// warp，每线程 4 行 x 8 token = 32 个输出）。双缓冲共享内存 9.25 KiB（48 KiB
+/// 上限下每 SM 驻 5 个 workgroup）：prologue 装入 blk_start，K 循环每步先把
+/// blk+1 预取进 10 个寄存器（LDG 与 dot8 计算重叠），算完 cur 再写入 nxt
+/// buffer，末尾一个 barrier 交付。支持 group.z 方向的 Split-K，按 block 分段。
 pub fn gemm_shader_source() -> String {
-    let mut s = String::with_capacity(12288);
+    let mut s = String::with_capacity(16384);
     s.push_str(Q8_COMMON);
     s.push_str(
         r#"
     const GEMM_BM: u32 = 64u;
     const GEMM_BT: u32 = 64u;
 
-    // 转置 [v4][idx] 布局（行距 66，66 % 8 = 2 让 8 连续 lane 命中 8 个不同
-    // 4-bank 组）+ block 级 f32 scale（[idx * 2 + blk_hi]）。
+    // 双缓冲：2 buffer x [2 v4][行距 66]（66 % 8 = 2，8 连续 lane 命中 8 个不同
+    // 4-bank 组）+ 每 buffer 64 个 f32 的 block 级 scale。
     var<workgroup> w_smem: array<vec4<u32>, 264>;
     var<workgroup> x_smem: array<vec4<u32>, 264>;
     var<workgroup> w_d_smem: array<f32, 128>;
     var<workgroup> x_d_smem: array<f32, 128>;
 
-    // 每线程 4 行 x 4 token；支持 group.z 方向的 Split-K，按 pair（2 个 block）分块。
     // 没有 early return：越界线程也要走到每个 barrier，最后由 store 守卫丢弃结果。
-    @compute @workgroup_size(256, 1, 1)
+    @compute @workgroup_size(128, 1, 1)
     fn linear_q8_gemm(
         @builtin(workgroup_id) group: vec3<u32>,
         @builtin(local_invocation_index) lid: u32,
     ) {
-        let row_slot = lid / 16u;
-        let token_slot = lid % 16u;
+        let row_slot = lid / 8u;
+        let lt0 = lid % 8u;
         let lr0 = row_slot * 4u;
-        let lr1 = lr0 + 1u;
-        let lr2 = lr0 + 2u;
-        let lr3 = lr0 + 3u;
-        // 交错 token：lt 每 16 一档，计算相 x_smem LDS.128 的连续 lane 命中不同 4-bank 组。
-        let lt0 = token_slot;
-        let lt1 = token_slot + 16u;
-        let lt2 = token_slot + 32u;
-        let lt3 = token_slot + 48u;
-        let row0 = group.y * GEMM_BM + lr0;
+        let warp = lid / 32u;
+        let lane = lid % 32u;
+
+        // 协同装填映射：128 线程 = 4 warp，每 warp 装一个 rg16 的一个 block
+        // （32 个连续 vec4 = 512 B）。
+        let load_idx = lid >> 1u;
+        let load_v4 = lid & 1u;
+        let load_rg16 = group.y * 4u + warp;
+        let padded_rg16s = (params.rows + 15u) / 16u;
+        let w_ok = load_rg16 < padded_rg16s;
         let wg_tok = group.x * GEMM_BT;
-        let t0 = wg_tok + lt0;
-        let t1 = wg_tok + lt1;
-        let t2 = wg_tok + lt2;
-        let t3 = wg_tok + lt3;
-
-        let total_blocks = params.cols / 32u;
-        let np = (total_blocks + 1u) / 2u;
-        let split_k = max(params.split_k, 1u);
-        let split_id = group.z;
-        let pairs_per_split = (np + split_k - 1u) / split_k;
-        let pair_start = split_id * pairs_per_split;
-        let pair_end = min(pair_start + pairs_per_split, np);
-
-        let act_vec4_stride = params.act_stride / 4u;
-        let w_row_stride = np * 4u;
-        let w_hi_off = np * 2u;
-        let ss = params.scales_stride;
-
-        // 协同装填映射：256 线程 = 64 行 x 4 vec4，每线程恰好 1 个 vec4。
-        // v4=0,1 装低 block（blk_hi=0）、v4=2,3 装高 block（blk_hi=1）。
-        let load_idx = lid / 4u;
-        let load_v4 = lid % 4u;
-        let load_row = group.y * GEMM_BM + load_idx;
         let load_tok = wg_tok + load_idx;
-        let w_ok = load_row < params.rows;
         let x_ok = load_tok < params.tokens;
         let v4_dst = load_v4 * 66u + load_idx;
-        let blk_hi = load_v4 >> 1u;
-        let v4_in_blk = load_v4 & 1u;
-        let d_dst = load_idx * 2u + blk_hi;
+        let scale_dst = (warp * 8u + lane) * 2u;
 
-        var acc0 = vec4<f32>(0.0);
-        var acc1 = vec4<f32>(0.0);
-        var acc2 = vec4<f32>(0.0);
-        var acc3 = vec4<f32>(0.0);
-
-        for (var pair = pair_start; pair < pair_end; pair++) {
-            let blk = pair * 2u + blk_hi;
-            let blk_ok = blk < total_blocks;
-            let w_base = select(pair * 2u, w_hi_off + pair * 2u, blk_hi != 0u);
-            if (w_ok && blk_ok) {
-                w_smem[v4_dst] = weight[load_row * w_row_stride + w_base + v4_in_blk];
-                if (v4_in_blk == 0u) {
-                    let sc = unpack2x16float(weight_scale[load_row * ss + pair]);
-                    w_d_smem[d_dst] = select(sc.x, sc.y, blk_hi != 0u);
-                }
-            } else {
-                w_smem[v4_dst] = vec4<u32>(0u);
-                if (v4_in_blk == 0u) { w_d_smem[d_dst] = 0.0; }
-            }
-            if (x_ok && blk_ok) {
-                let blk_off = blk * ACT_VEC4_PER_BLOCK;
-                x_smem[v4_dst] = input[load_tok * act_vec4_stride + blk_off + 1u + v4_in_blk];
-                if (v4_in_blk == 0u) {
-                    x_d_smem[d_dst] = bitcast<f32>(input[load_tok * act_vec4_stride + blk_off].x);
-                }
-            } else {
-                x_smem[v4_dst] = vec4<u32>(0u);
-                if (v4_in_blk == 0u) { x_d_smem[d_dst] = 0.0; }
-            }
-            workgroupBarrier();
-"#,
-    );
-    push_q8_gemm_compute(&mut s, 4, 66, false);
-    s.push_str(
-        r#"            workgroupBarrier();
-        }
-
-"#,
-    );
-    push_q8_gemm_stores(&mut s, 4);
-    s.push_str("    }\n");
-    s
-}
-
-/// Q8_0 prefill GEMM（宽版）：BM=128 x BT=64，每线程 8 行 x 4 token。
-/// w_smem 行距 130（130 % 8 = 2）：STS.128 的 8 连续 lane 命中 8 个不同 4-bank
-/// 组（{0,2,4,6,1,3,5,7}），计算相同行 lane 全广播，均无 bank 冲突；协同装填
-/// 每线程装 2 个 W vec4（行 load_idx 与 load_idx+64）+ 1 个 X vec4。计算相每个
-/// vec4 立即乘 scale 进 acc，把寄存器占用压在窄版的 ~1.2 倍以内。
-pub fn gemm_wide_shader_source() -> String {
-    let mut s = String::with_capacity(16384);
-    s.push_str(Q8_COMMON);
-    s.push_str(
-        r#"
-    const GEMM_BM: u32 = 128u;
-    const GEMM_BT: u32 = 64u;
-
-    // w_smem 行距 130：STS.128 的 8 连续 lane 命中 8 个不同 4-bank 组
-    // （{0,2,4,6,1,3,5,7}），计算相同行 lane 全广播，均无 bank 冲突。
-    var<workgroup> w_smem: array<vec4<u32>, 520>;
-    var<workgroup> x_smem: array<vec4<u32>, 264>;
-    var<workgroup> w_d_smem: array<f32, 256>;
-    var<workgroup> x_d_smem: array<f32, 128>;
-
-    // 每线程 8 行 x 4 token；支持 group.z 方向的 Split-K，按 pair（2 个 block）分块。
-    // 没有 early return：越界线程也要走到每个 barrier，最后由 store 守卫丢弃结果。
-    @compute @workgroup_size(256, 1, 1)
-    fn linear_q8_gemm_wide(
-        @builtin(workgroup_id) group: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32,
-    ) {
-        let row_slot = lid / 16u;
-        let token_slot = lid % 16u;
-        let lr0 = row_slot * 8u;
-        let lr1 = lr0 + 1u;
-        let lr2 = lr0 + 2u;
-        let lr3 = lr0 + 3u;
-        let lr4 = lr0 + 4u;
-        let lr5 = lr0 + 5u;
-        let lr6 = lr0 + 6u;
-        let lr7 = lr0 + 7u;
-        // 交错 token：lt 每 16 一档，计算相 x_smem LDS.128 的连续 lane 命中不同 4-bank 组。
-        let lt0 = token_slot;
-        let lt1 = token_slot + 16u;
-        let lt2 = token_slot + 32u;
-        let lt3 = token_slot + 48u;
-        let row0 = group.y * GEMM_BM + lr0;
-        let wg_tok = group.x * GEMM_BT;
-        let t0 = wg_tok + lt0;
-        let t1 = wg_tok + lt1;
-        let t2 = wg_tok + lt2;
-        let t3 = wg_tok + lt3;
-
-        let total_blocks = params.cols / 32u;
-        let np = (total_blocks + 1u) / 2u;
+        let nb = params.cols / 32u;
         let split_k = max(params.split_k, 1u);
         let split_id = group.z;
-        let pairs_per_split = (np + split_k - 1u) / split_k;
-        let pair_start = split_id * pairs_per_split;
-        let pair_end = min(pair_start + pairs_per_split, np);
+        let blks_per_split = (nb + split_k - 1u) / split_k;
+        let blk_start = split_id * blks_per_split;
+        let blk_end = min(blk_start + blks_per_split, nb);
 
         let act_vec4_stride = params.act_stride / 4u;
-        let w_row_stride = np * 4u;
-        let w_hi_off = np * 2u;
-        let ss = params.scales_stride;
+        let w_rg_base = load_rg16 * nb;
+        let x_tok_base = load_tok * act_vec4_stride;
 
-        // 协同装填映射：256 线程 = 128 行 x 2 + 64 token x 4 vec4，每线程装
-        // 2 个 W vec4（行 load_idx 与 load_idx+64）+ 1 个 X vec4。
-        let load_idx = lid / 4u;
-        let load_v4 = lid % 4u;
-        let load_row = group.y * GEMM_BM + load_idx;
-        let load_row_hi = load_row + 64u;
-        let load_tok = wg_tok + load_idx;
-        let w_ok = load_row < params.rows;
-        let w_ok_hi = load_row_hi < params.rows;
-        let x_ok = load_tok < params.tokens;
-        let v4_dst = load_v4 * 130u + load_idx;
-        let v4_dst_hi = v4_dst + 64u;
-        let blk_hi = load_v4 >> 1u;
-        let v4_in_blk = load_v4 & 1u;
-        let d_dst = load_idx * 2u + blk_hi;
-        let d_dst_hi = d_dst + 128u;
-        let x_dst = load_v4 * 66u + load_idx;
+        var acc0_lo = vec4<f32>(0.0);
+        var acc1_lo = vec4<f32>(0.0);
+        var acc2_lo = vec4<f32>(0.0);
+        var acc3_lo = vec4<f32>(0.0);
+        var acc0_hi = vec4<f32>(0.0);
+        var acc1_hi = vec4<f32>(0.0);
+        var acc2_hi = vec4<f32>(0.0);
+        var acc3_hi = vec4<f32>(0.0);
 
-        var acc0 = vec4<f32>(0.0);
-        var acc1 = vec4<f32>(0.0);
-        var acc2 = vec4<f32>(0.0);
-        var acc3 = vec4<f32>(0.0);
-        var acc4 = vec4<f32>(0.0);
-        var acc5 = vec4<f32>(0.0);
-        var acc6 = vec4<f32>(0.0);
-        var acc7 = vec4<f32>(0.0);
-
-        for (var pair = pair_start; pair < pair_end; pair++) {
-            let blk = pair * 2u + blk_hi;
-            let blk_ok = blk < total_blocks;
-            let w_base = select(pair * 2u, w_hi_off + pair * 2u, blk_hi != 0u);
-            if (w_ok && blk_ok) {
-                w_smem[v4_dst] = weight[load_row * w_row_stride + w_base + v4_in_blk];
-                if (v4_in_blk == 0u) {
-                    let sc = unpack2x16float(weight_scale[load_row * ss + pair]);
-                    w_d_smem[d_dst] = select(sc.x, sc.y, blk_hi != 0u);
+        // 空分段（Split-K 尾段越界）只跳过 K 循环：累加器保持 0，store 照常写出
+        // （reduce 读到全 0 部分和）。分支是 workgroup-uniform 的。
+        if (blk_start < blk_end) {
+            // prologue：blk_start 装入 buffer 0。
+            if (w_ok) {
+                w_smem[v4_dst] = weight[(w_rg_base + blk_start) * 32u + lane];
+                if (lane < 8u) {
+                    let sc = unpack2x16float(weight_scale[(w_rg_base + blk_start) * 8u + lane]);
+                    w_d_smem[scale_dst] = sc.x;
+                    w_d_smem[scale_dst + 1u] = sc.y;
                 }
             } else {
                 w_smem[v4_dst] = vec4<u32>(0u);
-                if (v4_in_blk == 0u) { w_d_smem[d_dst] = 0.0; }
-            }
-            if (w_ok_hi && blk_ok) {
-                w_smem[v4_dst_hi] = weight[load_row_hi * w_row_stride + w_base + v4_in_blk];
-                if (v4_in_blk == 0u) {
-                    let sc = unpack2x16float(weight_scale[load_row_hi * ss + pair]);
-                    w_d_smem[d_dst_hi] = select(sc.x, sc.y, blk_hi != 0u);
+                if (lane < 8u) {
+                    w_d_smem[scale_dst] = 0.0;
+                    w_d_smem[scale_dst + 1u] = 0.0;
                 }
-            } else {
-                w_smem[v4_dst_hi] = vec4<u32>(0u);
-                if (v4_in_blk == 0u) { w_d_smem[d_dst_hi] = 0.0; }
             }
-            if (x_ok && blk_ok) {
-                let blk_off = blk * ACT_VEC4_PER_BLOCK;
-                x_smem[x_dst] = input[load_tok * act_vec4_stride + blk_off + 1u + v4_in_blk];
-                if (v4_in_blk == 0u) {
-                    x_d_smem[d_dst] = bitcast<f32>(input[load_tok * act_vec4_stride + blk_off].x);
-                }
+            if (x_ok) {
+                let x_off = x_tok_base + blk_start * ACT_VEC4_PER_BLOCK;
+                x_smem[v4_dst] = input[x_off + 1u + load_v4];
+                if (load_v4 == 0u) { x_d_smem[load_idx] = bitcast<f32>(input[x_off].x); }
             } else {
-                x_smem[x_dst] = vec4<u32>(0u);
-                if (v4_in_blk == 0u) { x_d_smem[d_dst] = 0.0; }
+                x_smem[v4_dst] = vec4<u32>(0u);
+                if (load_v4 == 0u) { x_d_smem[load_idx] = 0.0; }
             }
             workgroupBarrier();
+
+            for (var blk = blk_start; blk < blk_end; blk++) {
+                let step = blk - blk_start;
+                let cur = step & 1u;
+                let nxt = 1u - cur;
+                let cur_sm = cur * 132u;
+                let cur_sd = cur * 64u;
+                let nxt_sm = nxt * 132u;
+                let nxt_sd = nxt * 64u;
+                let has_next = blk + 1u < blk_end;
+                let nb_next = min(blk + 1u, blk_end - 1u);
+
+                // 预取 blk+1 进 10 个寄存器（LDG 先行，与 cur 的 dot8 计算重叠）；
+                // 越界线程保持 0，不做任何 OOB 读。
+                var pw = vec4<u32>(0u);
+                var pwd = 0u;
+                if (w_ok) {
+                    pw = weight[(w_rg_base + nb_next) * 32u + lane];
+                    if (lane < 8u) { pwd = weight_scale[(w_rg_base + nb_next) * 8u + lane]; }
+                }
+                var px = vec4<u32>(0u);
+                var pxd = 0u;
+                if (x_ok) {
+                    let x_off = x_tok_base + nb_next * ACT_VEC4_PER_BLOCK;
+                    px = input[x_off + 1u + load_v4];
+                    if (load_v4 == 0u) { pxd = input[x_off].x; }
+                }
+
+                // 计算 cur buffer。
 "#,
     );
-    push_q8_gemm_compute(&mut s, 8, 130, true);
+    push_q8_gemm_bk32_compute(&mut s);
     s.push_str(
-        r#"            workgroupBarrier();
+        r#"                // 写入 nxt buffer（has_next 是 uniform 的，无发散；末轮的 nxt
+                // 之后不会被读）。
+                if (has_next) {
+                    w_smem[nxt_sm + v4_dst] = pw;
+                    if (lane < 8u) {
+                        let sc = unpack2x16float(pwd);
+                        w_d_smem[nxt_sd + scale_dst] = sc.x;
+                        w_d_smem[nxt_sd + scale_dst + 1u] = sc.y;
+                    }
+                    x_smem[nxt_sm + v4_dst] = px;
+                    if (load_v4 == 0u) { x_d_smem[nxt_sd + load_idx] = bitcast<f32>(pxd); }
+                }
+                workgroupBarrier();
+            }
         }
 
+        // stores
 "#,
     );
-    push_q8_gemm_stores(&mut s, 8);
+    push_q8_gemm_bk32_stores(&mut s);
     s.push_str("    }\n");
     s
 }
@@ -1781,57 +1689,127 @@ fn mmvq_shader_source(
     s
 }
 
-/// MMVQ 公共头：共享内存预算（含 Q8_COMMON 的 partial 1 KiB）——
-/// Q8_0：384 x 16 B x_smem + 4 KiB partial_v4 + 1 KiB = 11.0 KiB；
-/// K/IQ：608 x 16 B x_smem + 4 KiB partial_v4 + 1 KiB = 14.5 KiB。
+/// MMVQ 公共头（K/IQ 量化共用）：共享内存预算——
+/// 608 x 16 B x_smem + 4 KiB partial_v4 + 1 KiB（Q8_COMMON 的 partial）= 14.5 KiB。
 const MMVQ_HEAD: &str = r#"    const ROWS_PER_WG: u32 = 8u;
     const LANES_PER_ROW: u32 = 32u;
     const MMVQ_BT: u32 = 8u;"#;
 
-fn mmvq_q8_compute() -> String {
-    let mut c = String::new();
-    c.push_str(
-        r#"            if (valid && blk_slot < tile_blocks) {
-                let global_blk = tile_start + blk_slot;
-                let pair = global_blk >> 1u;
-                let hi = global_blk & 1u;
-                let s = unpack2x16float(weight_scale[scale_row + pair]);
-                let d_w = select(s.x, s.y, hi == 1u);
-                let w = weight[qs_row + hi * (num_pairs * 2u) + pair * 2u + word_half];
+/// Q8_0 MMVQ：16 行（一个 rg16）x 最多 8 token，8 个 warp 每轮流式读 8 个连续
+/// (rg16, blk)（每轮 4 KB 连续，LDG.128 全合并），每 lane 用 1 个 dot4 摊 block
+/// 的一半（16 权重），行内 16 路归约（stride 8/4/2/1）。
+pub fn mmvq_q8_shader_source() -> String {
+    let mut s = String::with_capacity(10240);
+    s.push_str(Q8_COMMON);
+    s.push_str(
+        r#"
+    const ROWS_PER_WG: u32 = 16u;
+    const LANES_PER_ROW: u32 = 16u;
+    const MMVQ_BT: u32 = 8u;
+    const TILE_BLOCKS: u32 = 16u;
+    var<workgroup> x_smem: array<vec4<u32>, 384>;
+    var<workgroup> partial_v4: array<vec4<f32>, 256>;
+
+    @compute @workgroup_size(256, 1, 1)
+    fn linear_q8_mmvq(
+        @builtin(workgroup_id) group: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32,
+    ) {
+        let warp = lid / 32u;
+        let lane = lid % 32u;
+        let row_in_wg = lane >> 1u;
+        let word_half = lane & 1u;
+        let rg16 = group.x;
+        let row = rg16 * ROWS_PER_WG + row_in_wg;
+        let valid = row < params.rows;
+        // tok_count 是 workgroup-uniform：early return 与后续所有 barrier 都在
+        // 统一控制流里。
+        let base_tok = params.tok_offset + group.y * MMVQ_BT;
+        if (base_tok >= params.tokens) { return; }
+        let tok_count = min(MMVQ_BT, params.tokens - base_tok);
+        let total_blocks = params.cols / 32u;
+        let act_vec4_stride = params.act_stride / 4u;
+
+        var a0 = 0.0;
+        var a1 = 0.0;
+        var a2 = 0.0;
+        var a3 = 0.0;
+        var a4 = 0.0;
+        var a5 = 0.0;
+        var a6 = 0.0;
+        var a7 = 0.0;
+        for (var tile_start = 0u; tile_start < total_blocks; tile_start += TILE_BLOCKS) {
+            let tile_blocks = min(TILE_BLOCKS, total_blocks - tile_start);
+            let tile_vec4 = tile_blocks * ACT_VEC4_PER_BLOCK;
+            let total_x = tok_count * tile_vec4;
+            for (var idx = lid; idx < total_x; idx += 256u) {
+                let lt = idx / tile_vec4;
+                let off = idx % tile_vec4;
+                x_smem[lt * tile_vec4 + off] = input[(base_tok + lt) * act_vec4_stride + tile_start * ACT_VEC4_PER_BLOCK + off];
+            }
+            workgroupBarrier();
+            if (valid) {
+                for (var local_blk = warp; local_blk < tile_blocks; local_blk += 8u) {
+                    let global_blk = tile_start + local_blk;
+                    let w = weight[(rg16 * total_blocks + global_blk) * 32u + lane];
+                    let sc = unpack2x16float(weight_scale[(rg16 * total_blocks + global_blk) * 8u + (row_in_wg >> 1u)]);
+                    let d_w = select(sc.x, sc.y, (row_in_wg & 1u) == 1u);
 "#,
     );
-    push_mmvq_token_accum(&mut c, |c, t| {
+    push_mmvq_token_accum(&mut s, |s, t| {
         writeln!(
-            c,
-            "                let xb = {t}u * tile_vec4 + blk_slot * ACT_VEC4_PER_BLOCK;
-                a{t} += f32(dot4(w, x_smem[xb + 1u + word_half])) * (d_w * bitcast<f32>(x_smem[xb].x));"
+            s,
+            "                    let xb = {t}u * tile_vec4 + local_blk * ACT_VEC4_PER_BLOCK;
+                    a{t} += f32(dot4(w, x_smem[xb + 1u + word_half])) * (d_w * bitcast<f32>(x_smem[xb].x));"
         )
         .unwrap();
     });
-    c.push_str("            }\n");
-    c
-}
+    s.push_str(
+        r#"                }
+            }
+            workgroupBarrier();
+        }
 
-/// Q8_0 MMVQ：每 lane 负责 1 个 32-权重 block 的半个 vec4（16 权重），
-/// 32 lane 一轮摊 16 个 block（TILE_BLOCKS=16），权重与 scale 每 tile 只读一遍。
-pub fn mmvq_q8_shader_source() -> String {
-    mmvq_shader_source(
-        "linear_q8_mmvq",
-        &format!(
-            "{MMVQ_HEAD}\n    const TILE_BLOCKS: u32 = 16u;\n    var<workgroup> x_smem: array<vec4<u32>, 384>;\n    var<workgroup> partial_v4: array<vec4<f32>, 256>;"
-        ),
-        r#"        let total_blocks = params.cols / 32u;
-        let num_pairs = (total_blocks + 1u) / 2u;
-        let blk_slot = lane >> 1u;
-        let word_half = lane & 1u;
-        let qs_row = row * (num_pairs * 4u);
-        let scale_row = row * params.scales_stride;"#,
-        &mmvq_q8_compute(),
-        "total_blocks",
-        "TILE_BLOCKS",
-        "ACT_VEC4_PER_BLOCK",
-        "tile_blocks",
-    )
+        // 两次 16 路归约（stride 8/4/2/1）：先 token 0..3，再 token 4..7。写入
+        // 必须落在行的 16-slot 块上（row_in_wg*16 + warp*2 + word_half），归约按
+        // r_red = lid/16 取行、t_red = lid%16 取部分和。
+        partial_v4[row_in_wg * 16u + warp * 2u + word_half] = vec4<f32>(a0, a1, a2, a3);
+        workgroupBarrier();
+        let r_red = lid / 16u;
+        let t_red = lid % 16u;
+        for (var stride = 8u; stride > 0u; stride >>= 1u) {
+            if (t_red < stride) { partial_v4[lid] += partial_v4[lid + stride]; }
+            workgroupBarrier();
+        }
+        let out_row = group.x * ROWS_PER_WG + r_red;
+        if (t_red == 0u && out_row < params.rows) {
+            let dst = base_tok * params.out_stride + params.row_offset + out_row;
+            output[dst] = bitcast<u32>(partial_v4[lid].x);
+            if (tok_count > 1u) { output[dst + params.out_stride] = bitcast<u32>(partial_v4[lid].y); }
+            if (tok_count > 2u) { output[dst + params.out_stride * 2u] = bitcast<u32>(partial_v4[lid].z); }
+            if (tok_count > 3u) { output[dst + params.out_stride * 3u] = bitcast<u32>(partial_v4[lid].w); }
+        }
+        // pass 2：token 4..8。tok_count 是 workgroup-uniform，这里的 barrier 安全。
+        if (tok_count > 4u) {
+            workgroupBarrier();
+            partial_v4[row_in_wg * 16u + warp * 2u + word_half] = vec4<f32>(a4, a5, a6, a7);
+            workgroupBarrier();
+            for (var stride = 8u; stride > 0u; stride >>= 1u) {
+                if (t_red < stride) { partial_v4[lid] += partial_v4[lid + stride]; }
+                workgroupBarrier();
+            }
+            if (t_red == 0u && out_row < params.rows) {
+                let dst = (base_tok + 4u) * params.out_stride + params.row_offset + out_row;
+                output[dst] = bitcast<u32>(partial_v4[lid].x);
+                if (tok_count > 5u) { output[dst + params.out_stride] = bitcast<u32>(partial_v4[lid].y); }
+                if (tok_count > 6u) { output[dst + params.out_stride * 2u] = bitcast<u32>(partial_v4[lid].z); }
+                if (tok_count > 7u) { output[dst + params.out_stride * 3u] = bitcast<u32>(partial_v4[lid].w); }
+            }
+        }
+    }
+"#,
+    );
+    s
 }
 
 fn mmvq_q4k_compute() -> String {

@@ -12,8 +12,8 @@ use wgpu::{
 use super::device::{storage_buffer, WgpuCore};
 use super::tiles::{
     DECODE_ROWS_PER_WG, GEMM_K_ROWS, GEMM_K_TOKENS, GEMM_MIN_TOKENS, GEMM_ROWS, GEMM_TOKENS,
-    GEMM_WIDE_ROWS, MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MIN_WORKGROUPS, MMVQ_MAX_TOKENS,
-    MMVQ_TOKENS, TARGET_SPLIT_K_WGS,
+    MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MMVQ_MAX_TOKENS, MMVQ_TOKENS, Q8_DECODE_ROWS_PER_WG,
+    TARGET_SPLIT_K_WGS,
 };
 use crate::backend::wgpu_activation;
 use crate::gguf::QuantType;
@@ -31,8 +31,10 @@ fn max_weight_chunk(core: &WgpuCore) -> usize {
 /// workgroup 上限约束（通用 kernel 每个 workgroup 一行）。
 fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> usize {
     let groups = core.device.limits().max_compute_workgroups_per_dimension as usize;
-    let rows_per_group = if quant == QuantType::Q8_0
-        || (quant == QuantType::Q4_K && core.q4k_dp4a)
+    let rows_per_group = if quant == QuantType::Q8_0 {
+        // Q8_0 的 16 行重排行组：decode / MMVQ 每 workgroup 处理一个 rg16。
+        Q8_DECODE_ROWS_PER_WG as usize
+    } else if (quant == QuantType::Q4_K && core.q4k_dp4a)
         || (quant == QuantType::Q6_K && core.q6k_dp4a)
         || (quant == QuantType::IQ2_S && core.iq2s_dp4a)
         || (quant == QuantType::IQ3_S && core.iq3s_dp4a)
@@ -42,9 +44,16 @@ fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> us
         1
     };
     let by_dispatch = groups.saturating_mul(rows_per_group.max(1)).max(1);
-    (max_weight_chunk(core) / row_bytes.max(1))
+    let raw = (max_weight_chunk(core) / row_bytes.max(1))
         .max(1)
-        .min(by_dispatch)
+        .min(by_dispatch);
+    // Q8_0 按 16 行组重排：块上限向下取整到 16 的倍数（并至少留出 16 行余量给
+    // 尾块补零），避免把本可单块放下的奇数行张量（如 token_embd 120818）误拆成两块。
+    if quant == QuantType::Q8_0 && raw >= 32 {
+        (raw - 16) & !15
+    } else {
+        raw
+    }
 }
 
 #[repr(C)]
@@ -123,44 +132,48 @@ pub(super) struct WgpuLinear {
     groups: Vec<LinearGroup>,
 }
 
-/// Q8_0 权重在加载期重排成「每行三段、每段 4 字（16 字节）对齐」：
+/// Q8_0 权重在加载期重排成 16 行一个行组（rg16）的合并读布局，每个
+/// `(rg16, blk)` 的 32 个权重 vec4 与 8 个 scale u32 各自连续，kernel 按块
+/// 流式读取时每 warp 一次命中 512 B 连续内存：
 ///
 /// ```text
-/// 行 r 的 qs：   [pair 0..num_pairs) 的 block 2p   (8 字)
-///                [pair 0..num_pairs) 的 block 2p+1 (8 字)
-/// 行 r 的 scale：[pair 0..num_pairs) 的 d0|d1<<16,  补齐到 4 的倍数
+/// qs:    [rg16][blk][r_in_16][2 个 vec4<u32>]  = 每 (rg16, blk) 512 B
+/// scale: [rg16][blk][8 个 u32]                 = 每 (rg16, blk) 32 B
+///        （u32[r/2] 的低 16 位 = 偶数行 r 的 f16 d，高 16 位 = 奇数行 r+1）
 /// ```
+///
+/// 不足 16 行的尾部行组补零（f16 0.0 / 全零 qs），kernel 的行越界守卫会丢弃。
 fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let blocks = cols / 32;
-    let num_pairs = blocks.div_ceil(2);
-    let scales_stride = num_pairs.div_ceil(4) * 4;
     let src_row_bytes = blocks * 34;
-    let qs_row_words = num_pairs * 16;
-    let mut qs = vec![0u32; rows * qs_row_words];
-    let mut scales = vec![0u32; rows * scales_stride];
-    // 逐行并行：每行输出只依赖自己的输入行，跨行零共享，结果与串行版逐位一致。
-    qs.par_chunks_mut(qs_row_words)
-        .zip(scales.par_chunks_mut(scales_stride))
-        .zip(data.par_chunks(src_row_bytes))
-        .for_each(|((qs_row, scale_row), src_row)| {
-            for pair in 0..num_pairs {
-                let lo = pair * 2;
-                let hi = lo + 1;
-                let lo_block = &src_row[lo * 34..(lo + 1) * 34];
-                let mut scale_word = u32::from(u16::from_le_bytes([lo_block[0], lo_block[1]]));
-                if hi < blocks {
-                    let hi_block = &src_row[hi * 34..(hi + 1) * 34];
-                    scale_word |= u32::from(u16::from_le_bytes([hi_block[0], hi_block[1]])) << 16;
+    let row_groups = rows.div_ceil(16);
+    let qs_group_words = blocks * 128;
+    let scale_group_words = blocks * 8;
+    let mut qs = vec![0u32; row_groups * qs_group_words];
+    let mut scales = vec![0u32; row_groups * scale_group_words];
+    // 逐行组并行：每个 16 行组的输出只依赖自己的输入行，跨组零共享，
+    // 结果与串行版逐位一致。
+    qs.par_chunks_mut(qs_group_words)
+        .zip(scales.par_chunks_mut(scale_group_words))
+        .zip(data.par_chunks(src_row_bytes * 16))
+        .for_each(|((qs_group, scale_group), src_group)| {
+            let group_rows = src_group.len() / src_row_bytes;
+            for r in 0..group_rows {
+                let src_row = &src_group[r * src_row_bytes..(r + 1) * src_row_bytes];
+                for blk in 0..blocks {
+                    let block = &src_row[blk * 34..(blk + 1) * 34];
                     for word in 0..8 {
-                        let at = hi_block[2 + word * 4..2 + word * 4 + 4].try_into().unwrap();
-                        qs_row[num_pairs * 8 + pair * 8 + word] = u32::from_le_bytes(at);
+                        let at = block[2 + word * 4..2 + word * 4 + 4].try_into().unwrap();
+                        qs_group[blk * 128 + r * 8 + word] = u32::from_le_bytes(at);
+                    }
+                    let d = u32::from(u16::from_le_bytes([block[0], block[1]]));
+                    let slot = blk * 8 + r / 2;
+                    if r % 2 == 0 {
+                        scale_group[slot] = d;
+                    } else {
+                        scale_group[slot] |= d << 16;
                     }
                 }
-                for word in 0..8 {
-                    let at = lo_block[2 + word * 4..2 + word * 4 + 4].try_into().unwrap();
-                    qs_row[pair * 8 + word] = u32::from_le_bytes(at);
-                }
-                scale_row[pair] = scale_word;
             }
         });
     (
@@ -353,8 +366,8 @@ impl LinearGroup {
         let iq2s_fast = quant == QuantType::IQ2_S && core.iq2s_dp4a;
         let iq3s_fast = quant == QuantType::IQ3_S && core.iq3s_dp4a;
         let (gpu_row_bytes, scales_stride) = if quant == QuantType::Q8_0 {
-            let num_pairs = (cols / 32).div_ceil(2);
-            (num_pairs * 16 * 4, round_up(num_pairs, 4))
+            let blocks = cols / 32;
+            (blocks * 32, blocks)
         } else if q4k_fast {
             let sbs = cols / 256;
             (sbs * 128, sbs * 4)
@@ -719,8 +732,14 @@ impl LinearGroup {
             .write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_pipeline(pipeline);
+        // Q8_0 的 16 行重排行组 vs K/IQ 的 8 行分摊。
+        let rows_per_wg = if self.quant == QuantType::Q8_0 {
+            Q8_DECODE_ROWS_PER_WG
+        } else {
+            DECODE_ROWS_PER_WG
+        };
         pass.dispatch_workgroups(
-            rows.div_ceil(DECODE_ROWS_PER_WG),
+            rows.div_ceil(rows_per_wg),
             (tokens - tok_offset).div_ceil(MMVQ_TOKENS),
             1,
         );
@@ -744,8 +763,9 @@ impl LinearGroup {
                 .get(&chunk.quant)
                 .expect("linear pipeline"),
         );
-        let groups = if chunk.quant == QuantType::Q8_0
-            || (chunk.quant == QuantType::Q4_K && self.core.q4k_dp4a)
+        let groups = if chunk.quant == QuantType::Q8_0 {
+            rows.div_ceil(Q8_DECODE_ROWS_PER_WG)
+        } else if (chunk.quant == QuantType::Q4_K && self.core.q4k_dp4a)
             || (chunk.quant == QuantType::Q6_K && self.core.q6k_dp4a)
             || (chunk.quant == QuantType::IQ2_S && self.core.iq2s_dp4a)
             || (chunk.quant == QuantType::IQ3_S && self.core.iq3s_dp4a)
@@ -760,72 +780,35 @@ impl LinearGroup {
     /// 主 GEMM dispatch（tile 选择 + Split-K 决策），token 数由调用方决定：整段
     /// prefill 或去掉 MMVQ 尾块后的主块（Split-K 逻辑按传入的 token 数评估）。
     /// 调用方保证 pipeline 已建出且 tokens >= GEMM_MIN_TOKENS。
-    fn dispatch_gemm_tokens(
-        &self,
-        pass: &mut ComputePass<'_>,
-        chunk: &GpuChunk,
-        tokens: u32,
-    ) {
+    fn dispatch_gemm_tokens(&self, pass: &mut ComputePass<'_>, chunk: &GpuChunk, tokens: u32) {
         let rows = chunk.rows as u32;
         let mut params = chunk.params_data;
         params.tokens = tokens;
         params.tok_offset = 0;
-        let allow_split_k =
-            tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
+        let allow_split_k = tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
         if self.quant == QuantType::Q8_0 {
-            let pairs = (chunk.params_data.cols / 32).div_ceil(2);
-            let max_sk = (pairs / MIN_PAIRS_PER_SPLIT).clamp(1, MAX_SPLIT_K);
+            let blocks = chunk.params_data.cols / 32;
+            let max_sk = (blocks / (MIN_PAIRS_PER_SPLIT * 2)).clamp(1, MAX_SPLIT_K);
             let can_split = allow_split_k
                 && chunk.split_bind_group.is_some()
                 && self.split_reduce.is_some()
                 && max_sk > 1;
-            // Q8_0 也换到 BT=64 tile：行块分界与 K 量化一致——大行块（gate_up）
-            // 走 wide 128 行 tile；中/小行块优先 narrow + Split-K（narrow 的
-            // workgroup 数是 wide 的 2 倍，同样的权重流量下并发更高，wide+Split-K
-            // 被 narrow+Split-K 支配）。
-            let use_wide = self.core.gemm_wide_pipeline.is_some();
-            let wide_base = rows.div_ceil(GEMM_WIDE_ROWS) * tokens.div_ceil(GEMM_K_TOKENS);
-            let narrow_base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_K_TOKENS);
-
-            let (pipeline, row_tile, token_tile, split_k) =
-                if use_wide && wide_base >= TARGET_SPLIT_K_WGS {
-                    (
-                        self.core.gemm_wide_pipeline.as_ref().expect("wide pipeline"),
-                        GEMM_WIDE_ROWS,
-                        GEMM_K_TOKENS,
-                        1u32,
-                    )
-                } else if can_split {
-                    let sk = TARGET_SPLIT_K_WGS.div_ceil(narrow_base).clamp(1, max_sk);
-                    (
-                        self.core.gemm_pipeline.as_ref().expect("q8 gemm pipeline"),
-                        GEMM_ROWS,
-                        GEMM_K_TOKENS,
-                        sk,
-                    )
-                } else if use_wide && wide_base >= MIN_WORKGROUPS {
-                    (
-                        self.core.gemm_wide_pipeline.as_ref().expect("wide pipeline"),
-                        GEMM_WIDE_ROWS,
-                        GEMM_K_TOKENS,
-                        1u32,
-                    )
-                } else {
-                    (
-                        self.core.gemm_pipeline.as_ref().expect("q8 gemm pipeline"),
-                        GEMM_ROWS,
-                        GEMM_K_TOKENS,
-                        1u32,
-                    )
-                };
-
+            // 单一 BK=32 双缓冲 kernel 在所有形状上支配宽窄两版：始终用
+            // BM=64 x BT=64，按 workgroup 数决定是否 Split-K。
+            let base = rows.div_ceil(GEMM_ROWS) * tokens.div_ceil(GEMM_K_TOKENS);
+            let split_k = if can_split && base < TARGET_SPLIT_K_WGS {
+                TARGET_SPLIT_K_WGS.div_ceil(base).clamp(1, max_sk)
+            } else {
+                1u32
+            };
+            let pipeline = self.core.gemm_pipeline.as_ref().expect("q8 gemm pipeline");
             self.dispatch_gemm(
                 pass,
                 chunk,
                 &mut params,
                 pipeline,
-                row_tile,
-                token_tile,
+                GEMM_ROWS,
+                GEMM_K_TOKENS,
                 tokens,
                 rows,
                 split_k,
