@@ -1559,15 +1559,25 @@ fn shader_tiles_match_rust() {
         rest[..end].parse().expect("const value")
     }
 
-    let decode = super::super::wgpu_shader::shader_source(crate::gguf::QuantType::Q8_0);
-    assert_eq!(
-        wgsl_const(&decode, "ROWS_PER_WG"),
-        super::tiles::Q8_DECODE_ROWS_PER_WG
-    );
-    assert_eq!(
-        wgsl_const(&decode, "LANES_PER_ROW"),
-        super::tiles::Q8_DECODE_LANES_PER_ROW
-    );
+    // Q8_0 / Q4_K / Q6_K 共用 rg16 decode（16 行 x 16 lane 合并读）；
+    // IQ2_S / IQ3_S 在 Phase 3B 前仍是 8 行 x 32 lane。
+    for (name, quant) in [
+        ("q8", crate::gguf::QuantType::Q8_0),
+        ("q4k", crate::gguf::QuantType::Q4_K),
+        ("q6k", crate::gguf::QuantType::Q6_K),
+    ] {
+        let decode = super::super::wgpu_shader::shader_source(quant);
+        assert_eq!(
+            wgsl_const(&decode, "ROWS_PER_WG"),
+            super::tiles::RG16_DECODE_ROWS_PER_WG,
+            "{name} decode ROWS_PER_WG"
+        );
+        assert_eq!(
+            wgsl_const(&decode, "LANES_PER_ROW"),
+            super::tiles::RG16_DECODE_LANES_PER_ROW,
+            "{name} decode LANES_PER_ROW"
+        );
+    }
 
     let gemm = super::super::wgpu_shader::gemm_shader_source();
     assert_eq!(wgsl_const(&gemm, "GEMM_BM"), super::tiles::GEMM_ROWS);
@@ -1610,29 +1620,30 @@ fn shader_tiles_match_rust() {
 
     // Q8_0 与 K 量化共用 BM=64 x BT=64 的协同装填分块。
 
-    // MMVQ：Q8_0 用 16 行重排行组（16 lane/行）；K/IQ 沿用 8 行 x 32 lane 映射，
-    // token 分块锁在 tiles::MMVQ_TOKENS。
-    {
-        let mmvq = super::super::wgpu_shader::mmvq_q8_shader_source();
+    // MMVQ：Q8_0 / Q4_K / Q6_K 用 16 行重排行组（16 lane/行）；IQ 沿用
+    // 8 行 x 32 lane 映射，token 分块锁在 tiles::MMVQ_TOKENS。
+    for (name, mmvq) in [
+        ("q8", super::super::wgpu_shader::mmvq_q8_shader_source()),
+        ("q4k", super::super::wgpu_shader::mmvq_q4k_shader_source()),
+        ("q6k", super::super::wgpu_shader::mmvq_q6k_shader_source()),
+    ] {
         assert_eq!(
             wgsl_const(&mmvq, "ROWS_PER_WG"),
-            super::tiles::Q8_DECODE_ROWS_PER_WG,
-            "q8 mmvq ROWS_PER_WG"
+            super::tiles::RG16_DECODE_ROWS_PER_WG,
+            "{name} mmvq ROWS_PER_WG"
         );
         assert_eq!(
             wgsl_const(&mmvq, "LANES_PER_ROW"),
-            super::tiles::Q8_DECODE_LANES_PER_ROW,
-            "q8 mmvq LANES_PER_ROW"
+            super::tiles::RG16_DECODE_LANES_PER_ROW,
+            "{name} mmvq LANES_PER_ROW"
         );
         assert_eq!(
             wgsl_const(&mmvq, "MMVQ_BT"),
             super::tiles::MMVQ_TOKENS,
-            "q8 mmvq MMVQ_BT"
+            "{name} mmvq MMVQ_BT"
         );
     }
     for (name, mmvq) in [
-        ("q4k", super::super::wgpu_shader::mmvq_q4k_shader_source()),
-        ("q6k", super::super::wgpu_shader::mmvq_q6k_shader_source()),
         ("iq2s", super::super::wgpu_shader::mmvq_iq2s_shader_source()),
         ("iq3s", super::super::wgpu_shader::mmvq_iq3s_shader_source()),
     ] {
@@ -2202,59 +2213,159 @@ fn mmvq_and_tail_split_matches_cpu() {
     }
 }
 
-/// Q6_K 加载期重排往返验证：把重排后的字节按 kernel 的读法解回去，
-/// 必须和 GGUF 原始 block 的语义逐位一致。
+/// Q4_K / Q6_K 加载期重排往返验证：把重排后的字节按 GPU kernel 的读法解回去，
+/// 必须和 GGUF 原始 block 的语义逐位一致。rows=1 验证单行组，rows=19 验证
+/// 多行组（2 个 rg16）+ 尾部行组补零。
 #[test]
 #[ignore = "requires a local GGUF"]
 fn k_quant_repack_round_trip() {
     let model = HunyuanDense::load("D:/Hy-MT3/models/Hy-MT3-1.8B-Q4_K_M.gguf").unwrap();
-    let tensor = &model.layers[0].down;
-    assert_eq!(format!("{}", tensor.quant()), "Q6_K");
-    let cols = tensor.cols();
+
+    // ---- Q6_K：压缩 6-bit [rg16][sb][q] 布局（ql 8 u32 + qh 4 u32 / quarter）----
+    let q6 = &model.layers[0].down;
+    assert_eq!(format!("{}", q6.quant()), "Q6_K");
+    let cols = q6.cols();
     let sbs = cols / 256;
     let row_bytes = sbs * 210;
-    let raw = &model.tensor_data(tensor)[..row_bytes];
-    let (qs_bytes, sc_bytes) = super::linear::repack_q6_k(raw, 1, cols);
+    let raw_all = model.tensor_data(q6);
+    for rows in [1usize, 19] {
+        let (qs_bytes, sc_bytes) = super::linear::repack_q6_k(&raw_all[..row_bytes * rows], rows, cols);
+        let qs: &[u32] = bytemuck::cast_slice(&qs_bytes);
+        let sc: &[u32] = bytemuck::cast_slice(&sc_bytes);
+        let row_groups = rows.div_ceil(16);
+        assert_eq!(qs.len(), row_groups * sbs * 4 * 192, "qs 长度 rows={rows}");
+        assert_eq!(sc.len(), row_groups * sbs * 80, "scales 长度 rows={rows}");
+
+        let mut worst = 0i32;
+        for r in 0..rows {
+            let rg16 = r / 16;
+            let row_in_wg = r % 16;
+            let src_row = &raw_all[r * row_bytes..(r + 1) * row_bytes];
+            // kernel 的 quarter 组基址：weight[(rg16 * total_q + global_q) * 48]。
+            let q_group = &qs[(rg16 * sbs * 4) * 192..];
+            for sb in 0..sbs {
+                let block = &src_row[sb * 210..(sb + 1) * 210];
+                // GGUF 布局展开（与 CPU 参考 dequantize_block 同一公式）。
+                let mut vals = [0u8; 256];
+                for (lane, val) in vals.iter_mut().enumerate() {
+                    let half = lane / 128;
+                    let within = lane % 128;
+                    let local = within % 32;
+                    let quadrant = within / 32;
+                    let ql_idx = half * 64
+                        + if (quadrant & 1) != 0 { local + 32 } else { local };
+                    let qh_idx = 128 + half * 32 + local;
+                    let ql = block[ql_idx];
+                    let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
+                    let high = (block[qh_idx] >> (quadrant * 2)) & 0x03;
+                    *val = low | (high << 4);
+                }
+                // 按 kernel 的读法解回：lane = (row_in_wg, half) 读 ql vec4
+                //（u32 [8*row_in_wg + 4*half .. +4））+ qh vec4（4 u32）。
+                for q in 0..4usize {
+                    let ql_at = q * 192 + row_in_wg * 8;
+                    let qh_at = q * 192 + 128 + row_in_wg * 4;
+                    for half in 0..2usize {
+                        for j in 0..16usize {
+                            let ql_word = q_group[sb * 768 + ql_at + half * 4 + j / 4];
+                            let ql_byte = ((ql_word >> ((j % 4) * 8)) & 0xff) as u8;
+                            let qh_word = q_group[sb * 768 + qh_at + j / 4];
+                            let qh_byte = ((qh_word >> ((j % 4) * 8)) & 0xff) as u8;
+                            // w_lo = vals[base + 16*half + j]，w_hi = vals[base + 32 + 16*half + j]
+                            let got_lo = (ql_byte & 0x0f)
+                                | (((qh_byte >> (half * 2)) & 3) << 4);
+                            let got_hi = (ql_byte >> 4)
+                                | (((qh_byte >> (4 + half * 2)) & 3) << 4);
+                            worst = worst.max(
+                                i32::from(got_lo ^ vals[q * 64 + half * 16 + j]).count_ones() as i32,
+                            );
+                            worst = worst.max(
+                                i32::from(got_hi ^ vals[q * 64 + 32 + half * 16 + j]).count_ones()
+                                    as i32,
+                            );
+                        }
+                    }
+                }
+                let sc_sb = &sc[rg16 * sbs * 80 + sb * 80..];
+                assert_eq!(
+                    sc_sb[row_in_wg],
+                    u32::from(u16::from_le_bytes([block[208], block[209]])),
+                    "d 搬运 rows={rows}"
+                );
+                for q in 0..4usize {
+                    let at = block[192 + q * 4..192 + q * 4 + 4].try_into().unwrap();
+                    assert_eq!(
+                        sc_sb[16 + q * 16 + row_in_wg],
+                        u32::from_le_bytes(at),
+                        "scales 搬运 rows={rows}"
+                    );
+                }
+            }
+        }
+        println!("q6k repack round trip (rows={rows}): 权重最大位差={worst}, sb={sbs}");
+        assert_eq!(worst, 0, "rows={rows}: 重排后的权重语义必须与 GGUF 完全一致");
+    }
+
+    // ---- Q4_K：[rg16][sb][q] 布局（qs 8 u32 + 预解包 (sc,m) / quarter）----
+    let q4 = &model.layers[0].gate;
+    assert_eq!(format!("{}", q4.quant()), "Q4_K");
+    let cols = q4.cols();
+    let sbs = cols / 256;
+    let row_bytes = sbs * 144;
+    let raw_all = model.tensor_data(q4);
+    let rows = 19usize;
+    let (qs_bytes, sc_bytes) = super::linear::repack_q4_k(&raw_all[..row_bytes * rows], rows, cols);
     let qs: &[u32] = bytemuck::cast_slice(&qs_bytes);
     let sc: &[u32] = bytemuck::cast_slice(&sc_bytes);
-    assert_eq!(qs.len(), sbs * 64, "qs 长度");
-    assert_eq!(sc.len(), sbs * 5, "scales 长度");
+    let row_groups = rows.div_ceil(16);
+    assert_eq!(qs.len(), row_groups * sbs * 4 * 128, "qs 长度");
+    assert_eq!(sc.len(), row_groups * sbs * 80, "scales 长度");
 
     let mut worst = 0i32;
-    for sb in 0..sbs {
-        let block = &raw[sb * 210..(sb + 1) * 210];
-        for lane in 0..256usize {
-            let half = lane / 128;
-            let within = lane % 128;
-            let local = within % 32;
-            let quadrant = within / 32;
-            let ql_idx = half * 64
-                + if (quadrant & 1) != 0 {
-                    local + 32
-                } else {
-                    local
-                };
-            let qh_idx = 128 + half * 32 + local;
-            let ql = block[ql_idx];
-            let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
-            let high = (block[qh_idx] >> (quadrant * 2)) & 0x03;
-            let expect = i32::from(low | (high << 4));
-            // kernel 的读法：vec4 = weight[qs_row + sb*16 + lane/16]，byte = lane%4
-            let word = qs[sb * 64 + lane / 4];
-            let got = ((word >> ((lane % 4) * 8)) & 0xff) as i32;
-            worst = worst.max((got - expect).abs());
-        }
-        assert_eq!(
-            sc[sb * 5],
-            u32::from(u16::from_le_bytes([block[208], block[209]])),
-            "d 搬运"
-        );
-        for w in 0..4usize {
-            let at = block[192 + w * 4..192 + w * 4 + 4].try_into().unwrap();
-            assert_eq!(sc[sb * 5 + 1 + w], u32::from_le_bytes(at), "scales 搬运");
+    for r in 0..rows {
+        let rg16 = r / 16;
+        let row_in_wg = r % 16;
+        let src_row = &raw_all[r * row_bytes..(r + 1) * row_bytes];
+        let q_group = &qs[(rg16 * sbs * 4) * 128..];
+        for sb in 0..sbs {
+            let block = &src_row[sb * 144..(sb + 1) * 144];
+            // quarter q 的 32 字节 nibble 流按 kernel 读法解回 u32。
+            for q in 0..4usize {
+                for word in 0..8usize {
+                    let at = 16 + q * 32 + word * 4;
+                    let expect = u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+                    let got = q_group[sb * 512 + q * 128 + row_in_wg * 8 + word];
+                    worst = worst.max((got ^ expect).count_ones() as i32);
+                }
+            }
+            let sc_sb = &sc[rg16 * sbs * 80 + sb * 80..];
+            assert_eq!(
+                sc_sb[row_in_wg],
+                u32::from_le_bytes(block[0..4].try_into().unwrap()),
+                "dm 搬运"
+            );
+            // 预解包 u8 (sc, m) 与 GGUF 6-bit 布局（scale_min_q4 公式）逐位一致。
+            let mut sc_ref = [0u8; 8];
+            let mut m_ref = [0u8; 8];
+            for j in 0..4usize {
+                sc_ref[j] = block[4 + j] & 0x3f;
+                m_ref[j] = block[8 + j] & 0x3f;
+            }
+            for j in 4..8usize {
+                sc_ref[j] = (block[8 + j] & 0x0f) | ((block[j] >> 6) << 4);
+                m_ref[j] = (block[8 + j] >> 4) | ((block[4 + j] >> 6) << 4);
+            }
+            for q in 0..4usize {
+                let got = sc_sb[16 + q * 16 + row_in_wg];
+                let expect = u32::from(sc_ref[q * 2])
+                    | (u32::from(sc_ref[q * 2 + 1]) << 8)
+                    | (u32::from(m_ref[q * 2]) << 16)
+                    | (u32::from(m_ref[q * 2 + 1]) << 24);
+                assert_eq!(got, expect, "(sc,m) 打包 sb={sb} q={q}");
+            }
         }
     }
-    println!("q6k repack round trip: 权重最大偏差={worst}, sb={sbs}");
+    println!("q4k repack round trip (rows={rows}): 权重最大位差={worst}, sb={sbs}");
     assert_eq!(worst, 0, "重排后的权重语义必须与 GGUF 完全一致");
 }
 

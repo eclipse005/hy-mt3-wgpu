@@ -12,7 +12,7 @@ use wgpu::{
 use super::device::{storage_buffer, WgpuCore};
 use super::tiles::{
     DECODE_ROWS_PER_WG, GEMM_K_ROWS, GEMM_K_TOKENS, GEMM_MIN_TOKENS, GEMM_ROWS, GEMM_TOKENS,
-    MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MMVQ_MAX_TOKENS, MMVQ_TOKENS, Q8_DECODE_ROWS_PER_WG,
+    MAX_SPLIT_K, MIN_PAIRS_PER_SPLIT, MMVQ_MAX_TOKENS, MMVQ_TOKENS, RG16_DECODE_ROWS_PER_WG,
     TARGET_SPLIT_K_WGS,
 };
 use crate::backend::wgpu_activation;
@@ -31,12 +31,10 @@ fn max_weight_chunk(core: &WgpuCore) -> usize {
 /// workgroup 上限约束（通用 kernel 每个 workgroup 一行）。
 fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> usize {
     let groups = core.device.limits().max_compute_workgroups_per_dimension as usize;
-    let rows_per_group = if quant == QuantType::Q8_0 {
-        // Q8_0 的 16 行重排行组：decode / MMVQ 每 workgroup 处理一个 rg16。
-        Q8_DECODE_ROWS_PER_WG as usize
-    } else if (quant == QuantType::Q4_K && core.q4k_dp4a)
-        || (quant == QuantType::Q6_K && core.q6k_dp4a)
-        || (quant == QuantType::IQ2_S && core.iq2s_dp4a)
+    let rows_per_group = if is_rg16(quant, core) {
+        // Q8_0 / Q4_K / Q6_K 的 16 行重排行组：decode / MMVQ 每 workgroup 处理一个 rg16。
+        RG16_DECODE_ROWS_PER_WG as usize
+    } else if (quant == QuantType::IQ2_S && core.iq2s_dp4a)
         || (quant == QuantType::IQ3_S && core.iq3s_dp4a)
     {
         DECODE_ROWS_PER_WG as usize
@@ -47,13 +45,21 @@ fn max_rows_per_chunk(core: &WgpuCore, quant: QuantType, row_bytes: usize) -> us
     let raw = (max_weight_chunk(core) / row_bytes.max(1))
         .max(1)
         .min(by_dispatch);
-    // Q8_0 按 16 行组重排：块上限向下取整到 16 的倍数（并至少留出 16 行余量给
+    // rg16 按 16 行组重排：块上限向下取整到 16 的倍数（并至少留出 16 行余量给
     // 尾块补零），避免把本可单块放下的奇数行张量（如 token_embd 120818）误拆成两块。
-    if quant == QuantType::Q8_0 && raw >= 32 {
+    if is_rg16(quant, core) && raw >= 32 {
         (raw - 16) & !15
     } else {
         raw
     }
+}
+
+/// 走 16 行重排行组（rg16）合并读布局的量化：Q8_0 始终是；Q4_K / Q6_K 在
+/// dp4a 探测通过时是（否则上传原始 GGUF 字节走 generic 标量 kernel）。
+fn is_rg16(quant: QuantType, core: &WgpuCore) -> bool {
+    quant == QuantType::Q8_0
+        || (quant == QuantType::Q4_K && core.q4k_dp4a)
+        || (quant == QuantType::Q6_K && core.q6k_dp4a)
 }
 
 #[repr(C)]
@@ -182,78 +188,156 @@ fn repack_q8_0(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-/// Q4_K 加载期拆两段（均 16 字节对齐、零字节膨胀）：
-/// - qs:    每 256 权重 128 B = 8 个 vec4<u32>
-/// - scale: 每 256 权重  16 B = 4 个 u32（d|dmin<<16 + 12 B scales）
+/// Q4_K 权重在加载期重排成 16 行行组（rg16）的合并读布局，零字节膨胀
+/// （144 B -> 128 B / 行 / sb）：
+///
+/// ```text
+/// qs:    [rg16][sb][q][32 个 vec4<u32>]  = 每 (rg16, sb, q) 512 B
+///        （quarter q 的 32 字节 nibble 流原样搬运：低 nibble = 子块 2q、
+///         高 nibble = 子块 2q+1，一个 warp 的 32 lane 恰好读完）
+/// scale: [rg16][sb][16 个 u32 dm][4 x 16 个 u32] = 每 (rg16, sb) 320 B
+///        （word 0 = d|dmin<<16 两个 f16；quarter q 的 word = 预解包 u8 的
+///         (sc[2q], sc[2q+1], m[2q], m[2q+1])，GPU 端零 6-bit 位运算）
+/// ```
+///
+/// 不足 16 行的尾部行组补零，kernel 的行越界守卫会丢弃。
 pub(super) fn repack_q4_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let sbs = cols / 256;
     let src_row_bytes = sbs * 144;
-    let mut qs = vec![0u8; rows * sbs * 128];
-    let mut scales = vec![0u8; rows * sbs * 16];
-    qs.par_chunks_mut(sbs * 128)
-        .zip(scales.par_chunks_mut(sbs * 16))
-        .zip(data.par_chunks(src_row_bytes))
-        .for_each(|((qs_row, sc_row), src_row)| {
-            for sb in 0..sbs {
-                let block = &src_row[sb * 144..(sb + 1) * 144];
-                sc_row[sb * 16..(sb + 1) * 16].copy_from_slice(&block[0..16]);
-                qs_row[sb * 128..(sb + 1) * 128].copy_from_slice(&block[16..144]);
+    let row_groups = rows.div_ceil(16);
+    let qs_group_words = sbs * 4 * 128;
+    let scale_group_words = sbs * 80;
+    let mut qs = vec![0u32; row_groups * qs_group_words];
+    let mut scales = vec![0u32; row_groups * scale_group_words];
+    // 逐行组并行：输出只依赖自己行组的输入行，结果与串行版逐位一致。
+    qs.par_chunks_mut(qs_group_words)
+        .zip(scales.par_chunks_mut(scale_group_words))
+        .zip(data.par_chunks(src_row_bytes * 16))
+        .for_each(|((qs_group, scale_group), src_group)| {
+            let group_rows = src_group.len() / src_row_bytes;
+            for r in 0..group_rows {
+                let src_row = &src_group[r * src_row_bytes..(r + 1) * src_row_bytes];
+                for sb in 0..sbs {
+                    let block = &src_row[sb * 144..(sb + 1) * 144];
+                    for q in 0..4usize {
+                        let at = (sb * 4 + q) * 128 + r * 8;
+                        for word in 0..8usize {
+                            let from = 16 + q * 32 + word * 4;
+                            qs_group[at + word] =
+                                u32::from_le_bytes(block[from..from + 4].try_into().unwrap());
+                        }
+                    }
+                    scale_group[sb * 80 + r] = u32::from_le_bytes(block[0..4].try_into().unwrap());
+                    // 8 组 6-bit scale/min 预解包（与 CPU 参考 scale_min_q4
+                    // 逐位一致；旧 GPU kernel 的 s0/s1/s2 位运算同为该公式）。
+                    let mut sc = [0u8; 8];
+                    let mut m = [0u8; 8];
+                    for j in 0..4usize {
+                        sc[j] = block[4 + j] & 0x3f;
+                        m[j] = block[8 + j] & 0x3f;
+                    }
+                    for j in 4..8usize {
+                        sc[j] = (block[8 + j] & 0x0f) | ((block[j] >> 6) << 4);
+                        m[j] = (block[8 + j] >> 4) | ((block[4 + j] >> 6) << 4);
+                    }
+                    for q in 0..4usize {
+                        scale_group[sb * 80 + 16 + q * 16 + r] = u32::from(sc[q * 2])
+                            | (u32::from(sc[q * 2 + 1]) << 8)
+                            | (u32::from(m[q * 2]) << 16)
+                            | (u32::from(m[q * 2 + 1]) << 24);
+                    }
+                }
             }
         });
-    (qs, scales)
+    (
+        bytemuck::cast_slice(&qs).to_vec(),
+        bytemuck::cast_slice(&scales).to_vec(),
+    )
 }
 
-/// Q6_K 加载期展开成 8-bit 值（q ∈ [0,63]，i8 里就是正数），每 super-block：
-///   qs:    64 个 u32 = 256 个 8-bit 权重（每个 u32 装 4 个），零位运算歧义
-///   scale: 5 个 u32（word0 = d_f16，word1..4 = 16 个 i8 scale）
-/// 体积 210 B -> 274 B（+30%，只影响 Q6_K 张量），换来的是和 Q8_0 一样直白的解包。
+/// Q6_K 权重压缩成 6-bit 打包（210 B -> 192 B / 行 / sb，-8.6%；旧版展开成
+/// 8-bit 是 256 B）的 rg16 合并读布局：
+///
+/// ```text
+/// qs:    [rg16][sb][q][ql: 8 u32][qh: 4 u32] = 每 (rg16, sb, q) 768 B
+///        （ql 32 字节 = 低 nibble 流 vals[base+k] / 高 nibble 流 vals[base+32+k]；
+///         qh 16 字节 = 4 个 2-bit 高位打包 [base+k][base+16+k][base+32+k][base+48+k]）
+/// scale: [rg16][sb][16 个 u32 d][4 x 16 个 u32] = 每 (rg16, sb) 320 B
+///        （word 0 = d f16；quarter q 的 word = 4 个 i8 scale 原样打包）
+/// ```
+///
+/// 加载期先按 GGUF 布局解出 256 个 6-bit 值，再按上面的紧凑打包重排；
+/// GPU 端用 `q6_signed` 就地把 [0..63] 转成 [-32..31] 的 i8，省掉
+/// bsum16 校正项。尾部行组补零。
 pub(super) fn repack_q6_k(data: &[u8], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
     let sbs = cols / 256;
     let src_row_bytes = sbs * 210;
-    let mut qs = vec![0u32; rows * sbs * 64];
-    let mut scales = vec![0u32; rows * sbs * 5];
-    // 最重的重排（每 super-block 逐 lane 解包 256 个权重），按行并行收益最大。
-    qs.par_chunks_mut(sbs * 64)
-        .zip(scales.par_chunks_mut(sbs * 5))
-        .zip(data.par_chunks(src_row_bytes))
-        .for_each(|((qs_row, sc_row), src_row)| {
-            for sb in 0..sbs {
-                let block = &src_row[sb * 210..(sb + 1) * 210];
-                // GGUF 布局展开：u = q（0..63），按线性权重顺序写进 64 个 u32
-                let mut word = 0u32;
-                let mut shift = 0u32;
-                let mut word_index = 0usize;
-                for lane in 0..256usize {
-                    let half = lane / 128;
-                    let within = lane % 128;
-                    let local = within % 32;
-                    let quadrant = within / 32;
-                    let ql_idx = half * 64
-                        + if (quadrant & 1) != 0 {
-                            local + 32
-                        } else {
-                            local
-                        };
-                    let qh_idx = 128 + half * 32 + local;
-                    let ql = block[ql_idx];
-                    let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
-                    let high = (block[qh_idx] >> (quadrant * 2)) & 0x03;
-                    let value = u32::from(low | (high << 4));
-                    word |= value << shift;
-                    shift += 8;
-                    if shift == 32 {
-                        qs_row[sb * 64 + word_index] = word;
-                        word_index += 1;
-                        word = 0;
-                        shift = 0;
+    let row_groups = rows.div_ceil(16);
+    let qs_group_words = sbs * 4 * 192;
+    let scale_group_words = sbs * 80;
+    let mut qs = vec![0u32; row_groups * qs_group_words];
+    let mut scales = vec![0u32; row_groups * scale_group_words];
+    qs.par_chunks_mut(qs_group_words)
+        .zip(scales.par_chunks_mut(scale_group_words))
+        .zip(data.par_chunks(src_row_bytes * 16))
+        .for_each(|((qs_group, scale_group), src_group)| {
+            let group_rows = src_group.len() / src_row_bytes;
+            let mut vals = [0u8; 256];
+            for r in 0..group_rows {
+                let src_row = &src_group[r * src_row_bytes..(r + 1) * src_row_bytes];
+                for sb in 0..sbs {
+                    let block = &src_row[sb * 210..(sb + 1) * 210];
+                    // GGUF Q6_K 展开（与 CPU 参考 dequantize_block 同一公式）。
+                    for (lane, val) in vals.iter_mut().enumerate() {
+                        let half = lane / 128;
+                        let within = lane % 128;
+                        let local = within % 32;
+                        let quadrant = within / 32;
+                        let ql_idx = half * 64
+                            + if (quadrant & 1) != 0 {
+                                local + 32
+                            } else {
+                                local
+                            };
+                        let qh_idx = 128 + half * 32 + local;
+                        let ql = block[ql_idx];
+                        let low = if quadrant >= 2 { ql >> 4 } else { ql & 0x0f };
+                        let high = (block[qh_idx] >> (quadrant * 2)) & 0x03;
+                        *val = low | (high << 4);
                     }
-                }
-
-                let sc_sb = &mut sc_row[sb * 5..(sb + 1) * 5];
-                sc_sb[0] = u32::from(u16::from_le_bytes([block[208], block[209]]));
-                for w in 0..4usize {
-                    let at = block[192 + w * 4..192 + w * 4 + 4].try_into().unwrap();
-                    sc_sb[1 + w] = u32::from_le_bytes(at);
+                    for q in 0..4usize {
+                        let base = q * 64;
+                        let ql_at = (sb * 4 + q) * 192 + r * 8;
+                        for word in 0..8usize {
+                            let mut packed = 0u32;
+                            for b in 0..4usize {
+                                let k = word * 4 + b;
+                                let byte =
+                                    (vals[base + k] & 0x0f) | ((vals[base + 32 + k] & 0x0f) << 4);
+                                packed |= u32::from(byte) << (b * 8);
+                            }
+                            qs_group[ql_at + word] = packed;
+                        }
+                        let qh_at = (sb * 4 + q) * 192 + 128 + r * 4;
+                        for word in 0..4usize {
+                            let mut packed = 0u32;
+                            for b in 0..4usize {
+                                let k = word * 4 + b;
+                                let byte = ((vals[base + k] >> 4) & 3)
+                                    | (((vals[base + 16 + k] >> 4) & 3) << 2)
+                                    | (((vals[base + 32 + k] >> 4) & 3) << 4)
+                                    | (((vals[base + 48 + k] >> 4) & 3) << 6);
+                                packed |= u32::from(byte) << (b * 8);
+                            }
+                            qs_group[qh_at + word] = packed;
+                        }
+                    }
+                    let sc_sb = &mut scale_group[sb * 80..(sb + 1) * 80];
+                    sc_sb[r] = u32::from(u16::from_le_bytes([block[208], block[209]]));
+                    for q in 0..4usize {
+                        let at = block[192 + q * 4..192 + q * 4 + 4].try_into().unwrap();
+                        sc_sb[16 + q * 16 + r] = u32::from_le_bytes(at);
+                    }
                 }
             }
         });
@@ -370,10 +454,10 @@ impl LinearGroup {
             (blocks * 32, blocks)
         } else if q4k_fast {
             let sbs = cols / 256;
-            (sbs * 128, sbs * 4)
+            (sbs * 128, sbs * 80)
         } else if q6k_fast {
             let sbs = cols / 256;
-            (sbs * 256, sbs * 5)
+            (sbs * 192, sbs * 80)
         } else if iq3s_fast {
             let sbs = cols / 256;
             (sbs * 96, sbs * 4)
@@ -732,9 +816,9 @@ impl LinearGroup {
             .write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_pipeline(pipeline);
-        // Q8_0 的 16 行重排行组 vs K/IQ 的 8 行分摊。
-        let rows_per_wg = if self.quant == QuantType::Q8_0 {
-            Q8_DECODE_ROWS_PER_WG
+        // Q8_0 / Q4_K / Q6_K 的 16 行重排行组 vs IQ 的 8 行分摊。
+        let rows_per_wg = if is_rg16(self.quant, &self.core) {
+            RG16_DECODE_ROWS_PER_WG
         } else {
             DECODE_ROWS_PER_WG
         };
@@ -763,11 +847,9 @@ impl LinearGroup {
                 .get(&chunk.quant)
                 .expect("linear pipeline"),
         );
-        let groups = if chunk.quant == QuantType::Q8_0 {
-            rows.div_ceil(Q8_DECODE_ROWS_PER_WG)
-        } else if (chunk.quant == QuantType::Q4_K && self.core.q4k_dp4a)
-            || (chunk.quant == QuantType::Q6_K && self.core.q6k_dp4a)
-            || (chunk.quant == QuantType::IQ2_S && self.core.iq2s_dp4a)
+        let groups = if is_rg16(chunk.quant, &self.core) {
+            rows.div_ceil(RG16_DECODE_ROWS_PER_WG)
+        } else if (chunk.quant == QuantType::IQ2_S && self.core.iq2s_dp4a)
             || (chunk.quant == QuantType::IQ3_S && self.core.iq3s_dp4a)
         {
             rows.div_ceil(DECODE_ROWS_PER_WG)

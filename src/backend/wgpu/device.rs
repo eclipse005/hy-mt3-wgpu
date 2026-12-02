@@ -303,16 +303,12 @@ impl WgpuCore {
         };
 
         let gemm_q4k_pipeline = if q4k_dp4a {
-            // 旧 Q4_K GEMM（acc + sb_acc + sb_min）寄存器贴近占用率悬崖，关闭
-            // bounds check 会让驱动调度器多活寄存器触发溢出；保持 checked 直到
-            // 下一阶段重构为精简寄存器的 WG=128 双缓冲 kernel。
-            try_pipeline_with_checks(
+            try_pipeline(
                 &device,
                 &linear_pipeline_layout,
                 "hy-mt3-gemm-q4k-pipeline",
                 &wgpu_shader::gemm_q4k_shader_source(),
                 "linear_q4k_gemm",
-                true,
             )
         } else {
             None
@@ -768,26 +764,8 @@ fn try_pipeline(
     source: &str,
     entry: &str,
 ) -> Option<ComputePipeline> {
-    try_pipeline_with_checks(device, layout, label, source, entry, false)
-}
-
-fn try_pipeline_with_checks(
-    device: &Device,
-    layout: &wgpu::PipelineLayout,
-    label: &str,
-    source: &str,
-    entry: &str,
-    force_checked: bool,
-) -> Option<ComputePipeline> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = if force_checked {
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: ShaderSource::Wgsl(source.to_string().into()),
-        })
-    } else {
-        create_shader_module(device, label, source)
-    };
+    let module = create_shader_module(device, label, source);
     let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(layout),

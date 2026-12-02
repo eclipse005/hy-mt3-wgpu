@@ -10,11 +10,12 @@ pub(super) const DECODE_ROWS_PER_WG: u32 = 8;
 #[allow(dead_code)]
 pub(super) const DECODE_LANES_PER_ROW: u32 = 32;
 
-/// Q8_0 专用 decode / MMVQ kernel：一个 workgroup 处理 16 行（一个重排行组
-/// rg16），一行由 16 个 lane 摊（每 lane 1 个 vec4 = 16 权重）。
-pub(super) const Q8_DECODE_ROWS_PER_WG: u32 = 16;
+/// Q8_0 / Q4_K / Q6_K 共用的 rg16 decode / MMVQ kernel：一个 workgroup 处理
+/// 16 行（一个重排行组 rg16），一行由 16 个 lane 摊（每 lane 1 个 vec4 =
+/// 16 权重）；8 个 warp 每轮流式读 8 个连续 (rg16, blk/sb/q)，LDG.128 全合并。
+pub(super) const RG16_DECODE_ROWS_PER_WG: u32 = 16;
 #[allow(dead_code)]
-pub(super) const Q8_DECODE_LANES_PER_ROW: u32 = 16;
+pub(super) const RG16_DECODE_LANES_PER_ROW: u32 = 16;
 
 /// prefill GEMM：一个 workgroup 覆盖多少行 / 多少 token（shader 里是 `GEMM_BM` / `GEMM_BT`）。
 /// GEMM_ROWS 仍是窄版 `gemm_shader_source` 的 `GEMM_BM`；GEMM_TOKENS（BT=32 的旧
