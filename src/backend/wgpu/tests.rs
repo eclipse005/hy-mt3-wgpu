@@ -2837,3 +2837,564 @@ fn forward_chunk_no_logits_matches_single_chunk() {
         &engine_logits,
     );
 }
+
+/// 逐字比较打包 Q8_K 块（d / qs / bsum）：量化输入完全一致时应逐位一致；
+/// amax 并列时融合版（256-lane 归约）与未融合版（64-lane 归约）的 tie-breaking
+/// 可能选到相反符号的最大元——数值上等价（整体变号，dp4a 点积符号相消），
+/// 允许 ±amax 符号翻转（-127..127 内无 clamp 边界，变号严格精确）。
+fn assert_q8_k_packed_match(label: &str, fused: &[u32], reference: &[u32], check_bsum: bool) {
+    let blocks = fused.len() / 76;
+    assert_eq!(fused.len(), blocks * 76, "{label}: fused size");
+    assert_eq!(reference.len(), blocks * 76, "{label}: reference size");
+    let mut exact_d = 0usize;
+    let mut flipped_d = 0usize;
+    let mut other_d = 0usize;
+    let mut q_mismatch = 0usize;
+    let mut bsum_mismatch = 0usize;
+    for block in 0..blocks {
+        let base = block * 76;
+        let d_a = f32::from_bits(fused[base]);
+        let d_b = f32::from_bits(reference[base]);
+        let flipped = d_a.to_bits() != d_b.to_bits() && d_a == -d_b;
+        if d_a.to_bits() == d_b.to_bits() {
+            exact_d += 1;
+        } else if flipped {
+            flipped_d += 1;
+        } else {
+            other_d += 1;
+        }
+        for word in 0..64u32 {
+            let wa = fused[base + 12 + word as usize];
+            let wb = reference[base + 12 + word as usize];
+            let ok = if flipped {
+                // 每字节 i8 变号（q ∈ [-127,127]，无 -128 边界）。
+                wa.to_le_bytes()
+                    .iter()
+                    .zip(wb.to_le_bytes().iter())
+                    .all(|(&a, &b)| ((a as i8).wrapping_neg() as u8) == b)
+            } else {
+                wa == wb
+            };
+            if !ok {
+                q_mismatch += 1;
+            }
+        }
+        if check_bsum {
+            for word in 0..8u32 {
+                let sa = fused[base + 4 + word as usize] as i32;
+                let sb = reference[base + 4 + word as usize] as i32;
+                if sa != if flipped { -sb } else { sb } {
+                    bsum_mismatch += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "{label}: blocks={blocks} d_exact={exact_d} d_flip={flipped_d} d_other={other_d} q_mismatch={q_mismatch} bsum_mismatch={bsum_mismatch}"
+    );
+    assert_eq!(other_d, 0, "{label}: d neither exact nor sign-flipped");
+    assert_eq!(q_mismatch, 0, "{label}: q mismatch");
+    assert_eq!(bsum_mismatch, 0, "{label}: bsum mismatch");
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn fused_ops_match_unfused() {
+    let core = Arc::new(WgpuCore::new(None, 32, 128, 8, 10000.0, 1).unwrap());
+    let eps = 1e-5f32;
+    let theta_bits = 10000.0f32.to_bits();
+
+    // ---- 1) rope_kv_write vs rope_norm + CPU F16 K/V 打包 ----
+    {
+        let kv_heads = 4usize;
+        let dim = 128usize;
+        let heads = 8usize;
+        let tokens = 5usize;
+        let position0 = 7usize;
+        let capacity = 32usize;
+        let query_size = heads * dim;
+        let kv_size = kv_heads * dim;
+        let qkv_stride = query_size + kv_size * 2;
+        let half = dim / 2;
+        let mut qkv = Vec::with_capacity(tokens * qkv_stride);
+        for t in 0..tokens {
+            qkv.extend(
+                (0..qkv_stride).map(|i| (((i * 13 % 61) as f32 - 30.0) + t as f32) / 17.0),
+            );
+        }
+        let k_norm: Vec<f32> = (0..dim).map(|i| 0.9 + i as f32 * 0.003).collect();
+        let qkv_buffer = f32_buffer(&core, &qkv);
+        let k_norm_buffer = f32_buffer(&core, &k_norm);
+        let stride_words = capacity * half;
+        let region = kv_heads * stride_words;
+        let kv_words = region * 2;
+        let kv_cache = storage_buffer(
+            &core.device,
+            "fused-kv",
+            kv_words * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let key_ref = storage_buffer(
+            &core.device,
+            "fused-key-ref",
+            kv_size * tokens * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let rope_kv = core.op(
+            "rope_kv_write",
+            OpParams::full(
+                dim as u32 | ((kv_heads as u32) << 16),
+                capacity as u32,
+                position0 as u32,
+                query_size as u32,
+                eps.to_bits(),
+                qkv_stride as u32,
+                0,
+                0,
+            ),
+            &qkv_buffer,
+            &core.scratch,
+            &k_norm_buffer,
+            &kv_cache,
+            &core.scratch_rw,
+        );
+        let rope_k = core.op(
+            "rope_norm",
+            OpParams::full(
+                dim as u32 | ((kv_heads as u32) << 16),
+                0,
+                position0 as u32,
+                theta_bits,
+                eps.to_bits(),
+                query_size as u32,
+                qkv_stride as u32,
+                kv_size as u32,
+            ),
+            &qkv_buffer,
+            &core.scratch,
+            &k_norm_buffer,
+            &key_ref,
+            &core.scratch_rw,
+        );
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            rope_kv.record_xy(&mut pass, kv_heads as u32, tokens as u32);
+            rope_k.record_xy(&mut pass, kv_heads as u32, tokens as u32);
+        }
+        core.queue.submit([encoder.finish()]);
+        let gpu_kv = read_u32(&core, &kv_cache, kv_words);
+        let roped_k = read_f32(&core, &key_ref);
+
+        let mut expected = vec![0u32; kv_words];
+        for head in 0..kv_heads {
+            for t in 0..tokens {
+                let position = position0 + t;
+                for lane in 0..half {
+                    let k_base = t * kv_size + head * dim;
+                    let v_base = t * qkv_stride + query_size + kv_size + head * dim;
+                    let k0 = half::f16::from_f32(roped_k[k_base + lane * 2]);
+                    let k1 = half::f16::from_f32(roped_k[k_base + lane * 2 + 1]);
+                    let v0 = half::f16::from_f32(qkv[v_base + lane * 2]);
+                    let v1 = half::f16::from_f32(qkv[v_base + lane * 2 + 1]);
+                    let at = head * stride_words + position * half + lane;
+                    expected[at] = k0.to_bits() as u32 | ((k1.to_bits() as u32) << 16);
+                    expected[region + at] =
+                        v0.to_bits() as u32 | ((v1.to_bits() as u32) << 16);
+                }
+            }
+        }
+        let mut bit_mismatch = 0usize;
+        let mut max_diff = 0.0f32;
+        for (&a, &b) in gpu_kv.iter().zip(&expected) {
+            if a != b {
+                bit_mismatch += 1;
+            }
+            for shift in [0u32, 16u32] {
+                let fa = half::f16::from_bits((a >> shift) as u16).to_f32();
+                let fb = half::f16::from_bits((b >> shift) as u16).to_f32();
+                max_diff = max_diff.max((fa - fb).abs());
+            }
+        }
+        println!(
+            "rope_kv_write: words={} bit_mismatch={bit_mismatch} max_diff={max_diff:e}",
+            gpu_kv.len()
+        );
+        assert!(max_diff < 1e-4, "rope_kv_write max_diff={max_diff:e}");
+        assert_eq!(bit_mismatch, 0, "rope_kv_write bit mismatch");
+    }
+
+    // ---- 2) silu_mul + 量化 融合 vs 未融合 ----
+    let ffn = 2048usize;
+    let tokens = 3usize;
+    let q8_words = (ffn / 32) * 12 * tokens;
+    let q8k_words = (ffn / 256) * 76 * tokens;
+    {
+        let mut gate_up = Vec::with_capacity(tokens * 2 * ffn);
+        for t in 0..tokens {
+            gate_up.extend(
+                (0..2 * ffn).map(|i| (((i * 37 % 101) as f32 - 50.0) + t as f32 * 3.0) / 23.0),
+            );
+        }
+        let gate_up_buffer = f32_buffer(&core, &gate_up);
+        let activated_ref = storage_buffer(
+            &core.device,
+            "fused-silu-activated",
+            ffn * tokens * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let silu_unfused = core.op(
+            "silu_mul",
+            OpParams::full(
+                ffn as u32,
+                0,
+                0,
+                0,
+                0,
+                ffn as u32,
+                ffn as u32,
+                0,
+            ),
+            &gate_up_buffer,
+            &core.scratch,
+            &core.scratch,
+            &activated_ref,
+            &core.scratch_rw,
+        );
+        let out_q8_0 = storage_buffer(
+            &core.device,
+            "fused-silu-q8_0",
+            q8_words * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let out_q4k = storage_buffer(
+            &core.device,
+            "fused-silu-q4k",
+            q8k_words * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let out_nobsum = storage_buffer(
+            &core.device,
+            "fused-silu-nobsum",
+            q8k_words * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let silu_fused = |entry: &'static str, output: &Buffer| {
+            core.op(
+                entry,
+                OpParams::full(ffn as u32, 0, 0, 0, 0, 0, 0, 0),
+                &gate_up_buffer,
+                &core.scratch,
+                &core.scratch,
+                output,
+                &core.scratch_rw,
+            )
+        };
+        let silu_q8_0 = silu_fused("silu_mul_q8_0", &out_q8_0);
+        let silu_q4k = silu_fused("silu_mul_q8_k_q4k", &out_q4k);
+        let silu_nobsum = silu_fused("silu_mul_q8_k_nobsum", &out_nobsum);
+        // 量化参考：activation_pipelines 读未融合的 activated_ref。
+        let (ref_q8_0, ref_q4k, ref_q6k) = run_activation_references(
+            &core,
+            &activated_ref,
+            ffn,
+            q8_words,
+            q8k_words,
+        );
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            silu_unfused
+                .record_xy(&mut pass, (ffn as u32).div_ceil(64), tokens as u32);
+            silu_q8_0.record_xy(&mut pass, (ffn / 32) as u32, tokens as u32);
+            silu_q4k.record_xy(&mut pass, (ffn / 256) as u32, tokens as u32);
+            silu_nobsum
+                .record_xy(&mut pass, (ffn / 256) as u32, tokens as u32);
+            ref_q8_0.record(&mut pass, (ffn / 32) as u32, tokens as u32);
+            ref_q4k.record(&mut pass, (ffn / 256) as u32, tokens as u32);
+            ref_q6k.record(&mut pass, (ffn / 256) as u32, tokens as u32);
+        }
+        core.queue.submit([encoder.finish()]);
+
+        let fused_q8_0 = read_u32(&core, &out_q8_0, q8_words);
+        let fused_q4k = read_u32(&core, &out_q4k, q8k_words);
+        let fused_nobsum = read_u32(&core, &out_nobsum, q8k_words);
+        let ref_q8_0_words = read_u32(&core, &ref_q8_0.output, q8_words);
+        let ref_q4k_words = read_u32(&core, &ref_q4k.output, q8k_words);
+        let ref_q6k_words = read_u32(&core, &ref_q6k.output, q8k_words);
+
+        let q8_mismatch = fused_q8_0
+            .iter()
+            .zip(&ref_q8_0_words)
+            .filter(|(a, b)| a != b)
+            .count();
+        println!("silu_mul_q8_0: words={} mismatch={q8_mismatch}", fused_q8_0.len());
+        assert_eq!(q8_mismatch, 0, "silu_mul_q8_0 must be bit-exact");
+
+        let q4k_mismatch = fused_q4k
+            .iter()
+            .zip(&ref_q4k_words)
+            .filter(|(a, b)| a != b)
+            .count();
+        println!(
+            "silu_mul_q8_k_q4k: words={} mismatch={q4k_mismatch}",
+            fused_q4k.len()
+        );
+        assert_eq!(q4k_mismatch, 0, "silu_mul_q8_k_q4k must be bit-exact");
+
+        // nobsum：d / qs 必须逐位一致；bsum 字（word 4..12）Q6_K kernel 不读，跳过。
+        let mut nobsum_mismatch = 0usize;
+        for block in 0..(ffn / 256) * tokens {
+            let base = block * 76;
+            for (offset, word) in [(0usize, 1usize), (12, 64)] {
+                let range = base + offset..base + offset + word;
+                nobsum_mismatch += fused_nobsum[range.clone()]
+                    .iter()
+                    .zip(&ref_q6k_words[range])
+                    .filter(|(a, b)| a != b)
+                    .count();
+            }
+        }
+        println!(
+            "silu_mul_q8_k_nobsum: d/qs mismatch={nobsum_mismatch}"
+        );
+        assert_eq!(nobsum_mismatch, 0, "silu_mul_q8_k_nobsum d/qs must be bit-exact");
+    }
+
+    // ---- 3) residual_norm + 量化 融合 vs 未融合 ----
+    let dim = 2048usize;
+    let res_tokens = 3usize;
+    let res_q8_words = (dim / 32) * 12 * res_tokens;
+    let res_q8k_words = (dim / 256) * 76 * res_tokens;
+    {
+        // 每 256 块内 |value| 全异（73 与 256 互质 => 块内排列），避免 amax 并列。
+        let gen = |t: usize, salt: u32| -> Vec<f32> {
+            (0..dim)
+                .map(|i| {
+                    let k = ((i % 256) * 73 + 5) % 256;
+                    let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    k as f32 * 0.0005 * sign
+                        + (salt as f32) * 0.017
+                        + t as f32 * 0.37
+                })
+                .collect()
+        };
+        let hidden_in: Vec<f32> = (0..res_tokens).flat_map(|t| gen(t, 11)).collect();
+        let projected: Vec<f32> = (0..res_tokens).flat_map(|t| gen(t, 29)).collect();
+        let weight: Vec<f32> = (0..dim).map(|i| 0.85 + (i % 97) as f32 * 0.002).collect();
+        let hidden_in_buffer = f32_buffer(&core, &hidden_in);
+        let projected_buffer = f32_buffer(&core, &projected);
+        let weight_buffer = f32_buffer(&core, &weight);
+        let hidden_ref = storage_buffer(
+            &core.device,
+            "fused-res-hidden-ref",
+            dim * res_tokens * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let normed_ref = storage_buffer(
+            &core.device,
+            "fused-res-normed-ref",
+            dim * res_tokens * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let residual_unfused = core.op(
+            "residual_norm",
+            OpParams::full(
+                dim as u32,
+                eps.to_bits(),
+                0,
+                0,
+                0,
+                0,
+                dim as u32,
+                0,
+            ),
+            &hidden_in_buffer,
+            &projected_buffer,
+            &weight_buffer,
+            &hidden_ref,
+            &normed_ref,
+        );
+        let hidden_fused: [Buffer; 3] = [
+            storage_buffer(&core.device, "fused-res-hidden-0", dim * res_tokens * 4, BufferUsages::COPY_SRC),
+            storage_buffer(&core.device, "fused-res-hidden-1", dim * res_tokens * 4, BufferUsages::COPY_SRC),
+            storage_buffer(&core.device, "fused-res-hidden-2", dim * res_tokens * 4, BufferUsages::COPY_SRC),
+        ];
+        let out_q8_0 = storage_buffer(
+            &core.device,
+            "fused-res-q8_0",
+            res_q8_words * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let out_q4k = storage_buffer(
+            &core.device,
+            "fused-res-q4k",
+            res_q8k_words * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let out_nobsum = storage_buffer(
+            &core.device,
+            "fused-res-nobsum",
+            res_q8k_words * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let fused = |entry: &'static str, hidden: &Buffer, packed: &Buffer| {
+            core.op(
+                entry,
+                OpParams::full(dim as u32, eps.to_bits(), 0, 0, 0, 0, dim as u32, 0),
+                &hidden_in_buffer,
+                &projected_buffer,
+                &weight_buffer,
+                hidden,
+                packed,
+            )
+        };
+        let fused_q8_0 = fused("residual_norm_q8_0", &hidden_fused[0], &out_q8_0);
+        let fused_q4k = fused("residual_norm_q8_k_q4k", &hidden_fused[1], &out_q4k);
+        let fused_nobsum = fused("residual_norm_q8_k_nobsum", &hidden_fused[2], &out_nobsum);
+        let (ref_q8_0, ref_q4k, ref_q6k) = run_activation_references(
+            &core,
+            &normed_ref,
+            dim,
+            res_q8_words,
+            res_q8k_words,
+        );
+        let mut encoder = core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            residual_unfused.record_xy(&mut pass, 1, res_tokens as u32);
+            fused_q8_0.record_xy(&mut pass, 1, res_tokens as u32);
+            fused_q4k.record_xy(&mut pass, 1, res_tokens as u32);
+            fused_nobsum.record_xy(&mut pass, 1, res_tokens as u32);
+            ref_q8_0.record(&mut pass, (dim / 32) as u32, res_tokens as u32);
+            ref_q4k.record(&mut pass, (dim / 256) as u32, res_tokens as u32);
+            ref_q6k.record(&mut pass, (dim / 256) as u32, res_tokens as u32);
+        }
+        core.queue.submit([encoder.finish()]);
+
+        let hidden_ref_words = read_u32(&core, &hidden_ref, dim * res_tokens);
+        for (index, hidden) in hidden_fused.iter().enumerate() {
+            let fused_words = read_u32(&core, hidden, dim * res_tokens);
+            let mismatch = fused_words
+                .iter()
+                .zip(&hidden_ref_words)
+                .filter(|(a, b)| a != b)
+                .count();
+            println!("residual hidden_out[{index}]: mismatch={mismatch}");
+            assert_eq!(mismatch, 0, "residual hidden_out[{index}] must be bit-exact");
+        }
+
+        let fused_q8_0_words = read_u32(&core, &out_q8_0, res_q8_words);
+        let ref_q8_0_words = read_u32(&core, &ref_q8_0.output, res_q8_words);
+        let q8_mismatch = fused_q8_0_words
+            .iter()
+            .zip(&ref_q8_0_words)
+            .filter(|(a, b)| a != b)
+            .count();
+        println!(
+            "residual_norm_q8_0: words={} mismatch={q8_mismatch}",
+            fused_q8_0_words.len()
+        );
+        assert_eq!(q8_mismatch, 0, "residual_norm_q8_0 must be bit-exact");
+
+        let fused_q4k_words = read_u32(&core, &out_q4k, res_q8k_words);
+        let ref_q4k_words = read_u32(&core, &ref_q4k.output, res_q8k_words);
+        assert_q8_k_packed_match(
+            "residual_norm_q8_k_q4k",
+            &fused_q4k_words,
+            &ref_q4k_words,
+            true,
+        );
+
+        let fused_nobsum_words = read_u32(&core, &out_nobsum, res_q8k_words);
+        let ref_q6k_words = read_u32(&core, &ref_q6k.output, res_q8k_words);
+        // nobsum 不写 bsum：置零后走同一比较器（跳过 bsum 字）。
+        let mut nobsum_masked = fused_nobsum_words.clone();
+        for block in 0..(dim / 256) * res_tokens {
+            for word in 0..8usize {
+                nobsum_masked[block * 76 + 4 + word] = ref_q6k_words[block * 76 + 4 + word];
+            }
+        }
+        assert_q8_k_packed_match(
+            "residual_norm_q8_k_nobsum",
+            &nobsum_masked,
+            &ref_q6k_words,
+            true,
+        );
+    }
+}
+
+/// 三个 activation 量化参考（Q8_0 / Q4_K / Q6_K）：读 `input`，各自输出到独立
+/// buffer，`record` 按 (blocks_x, tokens) dispatch。
+struct ActRef {
+    output: Buffer,
+    bind_group: wgpu::BindGroup,
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl ActRef {
+    fn record(&self, pass: &mut wgpu::ComputePass<'_>, blocks_x: u32, tokens: u32) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(blocks_x, tokens, 1);
+    }
+}
+
+fn run_activation_references(
+    core: &Arc<WgpuCore>,
+    input: &Buffer,
+    cols: usize,
+    q8_words: usize,
+    q8k_words: usize,
+) -> (ActRef, ActRef, ActRef) {
+    use crate::gguf::QuantType;
+    let make = |quant: QuantType, block_len: u32, words: usize| {
+        let output = storage_buffer(
+            &core.device,
+            "fused-act-ref",
+            words * 4,
+            BufferUsages::COPY_SRC,
+        );
+        let params = core.device.create_buffer(&BufferDescriptor {
+            label: Some("fused-act-ref-params"),
+            size: 8,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        core.queue
+            .write_buffer(&params, 0, bytemuck::cast_slice(&[cols as u32, block_len]));
+        let bind_group = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fused-act-ref-bind"),
+            layout: &core.activation_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: output.as_entire_binding(),
+                },
+            ],
+        });
+        let pipeline = core
+            .activation_pipelines
+            .get(&quant)
+            .expect("activation pipeline")
+            .clone();
+        ActRef {
+            output,
+            bind_group,
+            pipeline,
+        }
+    };
+    (
+        make(QuantType::Q8_0, 32, q8_words),
+        make(QuantType::Q4_K, 256, q8k_words),
+        make(QuantType::Q6_K, 256, q8k_words),
+    )
+}

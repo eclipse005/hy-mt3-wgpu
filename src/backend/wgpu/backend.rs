@@ -1,18 +1,97 @@
 use std::sync::{mpsc, Arc};
 
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use wgpu::{Buffer, BufferDescriptor, BufferUsages, MapMode};
 
 use super::device::{storage_buffer, GpuOp, OpParams, WgpuCore};
 use super::kv::KvCache;
 use super::linear::WgpuLinear;
 use crate::backend::Backend;
-use crate::model::HunyuanDense;
+use crate::gguf::QuantType;
+use crate::model::{HunyuanDense, QuantTensor};
 
 /// 一次 forward_chunk 最多处理的 token 数。等于 4 个 GEMM token tile（BT=64）：
 /// 每多一点都要重读全部权重，所以块越大越省带宽（L2 还能接住同一行块的重读）。
 /// 256 也让 132 token 级别的 7B prompt 不再切出 128+4 的尾块。
 pub(super) const CHUNK: usize = (super::tiles::GEMM_K_TOKENS as usize) * 4;
+
+/// silu→down / residual→gate_up・qkv 融合路径写入 activation_scratch 的激活格式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FusedAct {
+    /// `silu_mul_q8_0` / `residual_norm_q8_0`（每 32 元素 12 u32）。
+    Q8_0,
+    /// `silu_mul_q8_k_q4k` / `residual_norm_q8_k_q4k`（Q4_K kernel 读 i32 bsum）。
+    Q8KQ4K,
+    /// `silu_mul_q8_k_nobsum` / `residual_norm_q8_k_nobsum`（Q6_K/IQ2_S/IQ3_S
+    /// 的 dp4a kernel 不读 bsum）。
+    Q8KNoBsum,
+}
+
+impl FusedAct {
+    fn silu_entry(self) -> &'static str {
+        match self {
+            FusedAct::Q8_0 => "silu_mul_q8_0",
+            FusedAct::Q8KQ4K => "silu_mul_q8_k_q4k",
+            FusedAct::Q8KNoBsum => "silu_mul_q8_k_nobsum",
+        }
+    }
+
+    fn residual_entry(self) -> &'static str {
+        match self {
+            FusedAct::Q8_0 => "residual_norm_q8_0",
+            FusedAct::Q8KQ4K => "residual_norm_q8_k_q4k",
+            FusedAct::Q8KNoBsum => "residual_norm_q8_k_nobsum",
+        }
+    }
+
+    /// silu 融合 kernel 的 x 维 workgroup 数。
+    fn silu_blocks(self, ffn: u32) -> u32 {
+        match self {
+            FusedAct::Q8_0 => ffn / 32,
+            FusedAct::Q8KQ4K | FusedAct::Q8KNoBsum => ffn / 256,
+        }
+    }
+}
+
+/// 该组张量能否走融合激活路径：全部同量化类型、列数满足打包对齐、设备支持
+/// 对应 dp4a kernel（HY_NO_DP4A=1 / F32 / F16 / 混量化 QKV 都返回 None）。
+fn fused_act_kind(
+    core: &WgpuCore,
+    tensors: &[&QuantTensor],
+    cols: usize,
+    max_dim: Option<usize>,
+) -> Option<FusedAct> {
+    let first = tensors.first()?;
+    let quant = first.quant();
+    if tensors.iter().any(|tensor| tensor.quant() != quant) {
+        return None;
+    }
+    if max_dim.is_some_and(|max| cols > max) {
+        return None;
+    }
+    match quant {
+        QuantType::Q8_0 if cols.is_multiple_of(32) => Some(FusedAct::Q8_0),
+        QuantType::Q4_K if core.q4k_dp4a && cols.is_multiple_of(256) => Some(FusedAct::Q8KQ4K),
+        QuantType::Q6_K if core.q6k_dp4a && cols.is_multiple_of(256) => Some(FusedAct::Q8KNoBsum),
+        QuantType::IQ2_S if core.iq2s_dp4a && cols.is_multiple_of(256) => Some(FusedAct::Q8KNoBsum),
+        QuantType::IQ3_S if core.iq3s_dp4a && cols.is_multiple_of(256) => Some(FusedAct::Q8KNoBsum),
+        _ => None,
+    }
+}
+
+/// 与 `LinearGroup::new` 的共享 activation scratch 判定同一公式：容量装不下时
+/// group 会退回私有 buffer，融合路径必须退回未融合（否则读到垃圾）。
+fn fits_shared_scratch(
+    core: &WgpuCore,
+    tensors: &[&QuantTensor],
+    scratch_bytes: usize,
+    tokens: usize,
+) -> bool {
+    tensors
+        .iter()
+        .all(|tensor| activation_words(core, tensor, tokens) * 4 <= scratch_bytes)
+}
 
 struct GpuLayer {
     qkv: WgpuLinear,
@@ -21,10 +100,18 @@ struct GpuLayer {
     down: WgpuLinear,
     kv: KvCache,
     rope_q: GpuOp,
-    rope_k: GpuOp,
+    rope_kv: GpuOp,
     residual_ffn: GpuOp,
     residual_next: GpuOp,
     silu: GpuOp,
+    /// 本层 qkv 直接读上一层 residual_next 写进 scratch 的打包激活。
+    qkv_prequantized: bool,
+    /// 本层 gate_up 直接读 residual_ffn（融合版）写进 scratch 的打包激活。
+    gate_up_prequantized: bool,
+    /// 本层 down 直接读 silu（融合版）写进 scratch 的打包激活。
+    down_prequantized: bool,
+    /// None = 未融合的 silu_mul（写 activated F32）。
+    silu_fused: Option<FusedAct>,
 }
 
 #[allow(dead_code)]
@@ -38,7 +125,6 @@ pub(crate) struct WgpuBackend {
     last_norm: Buffer,
     qkv: Buffer,
     query: Buffer,
-    key: Buffer,
     pub(super) attention: Buffer,
     projected: Buffer,
     gate_up: Buffer,
@@ -46,6 +132,11 @@ pub(crate) struct WgpuBackend {
     _activation_scratch: Buffer,
     logits: Buffer,
     readback: Buffer,
+    /// 每块 forward 只写一次的共享 per-pass OpParams（所有层共用）。
+    rope_q_params: Buffer,
+    rope_kv_params: Buffer,
+    attn_decode_params: Buffer,
+    attn_prefill_params: Buffer,
     capacity: usize,
     chunk: usize,
     step: usize,
@@ -139,12 +230,6 @@ impl WgpuBackend {
             cfg.query_size() * chunk * 4,
             BufferUsages::COPY_DST,
         );
-        let key = storage_buffer(
-            &core.device,
-            "hy-mt3-key",
-            cfg.kv_size() * chunk * 4,
-            BufferUsages::COPY_DST,
-        );
         let attention = storage_buffer(
             &core.device,
             "hy-mt3-attention",
@@ -161,12 +246,6 @@ impl WgpuBackend {
             &core.device,
             "hy-mt3-gate-up",
             cfg.feed_forward_size * 2 * chunk * 4,
-            BufferUsages::COPY_DST,
-        );
-        let activated = storage_buffer(
-            &core.device,
-            "hy-mt3-activated",
-            cfg.feed_forward_size * chunk * 4,
             BufferUsages::COPY_DST,
         );
         let logits = storage_buffer(
@@ -210,6 +289,58 @@ impl WgpuBackend {
             BufferUsages::COPY_DST,
         );
 
+        // 逐层判定三处融合（与 LinearGroup::new 的共享 scratch 判定同一公式，
+        // 容量不够时退回未融合路径）：silu→down、residual→gate_up、
+        // residual→下一层 qkv。全部在构建层图之前一次性算出。
+        let down_fused: Vec<Option<FusedAct>> = model
+            .layers
+            .iter()
+            .map(|layer| {
+                fused_act_kind(&core, &[&layer.down], cfg.feed_forward_size, None).filter(|_| {
+                    fits_shared_scratch(&core, &[&layer.down], act_scratch_bytes, chunk)
+                })
+            })
+            .collect();
+        let gate_up_fused: Vec<Option<FusedAct>> = model
+            .layers
+            .iter()
+            .map(|layer| {
+                if !cfg.hidden_size.is_multiple_of(256) {
+                    return None;
+                }
+                fused_act_kind(&core, &[&layer.gate, &layer.up], cfg.hidden_size, Some(4096))
+                    .filter(|_| {
+                        fits_shared_scratch(&core, &[&layer.gate], act_scratch_bytes, chunk)
+                    })
+            })
+            .collect();
+        // next_qkv_fused[index] = Some(kind)：第 index 层的 residual_next 用融合版
+        // 把打包激活写进 scratch，第 index+1 层的 qkv 直接读（record_prequantized）。
+        // 最后一层永远是 None：residual_next 写 norm，喂 last_norm → output。
+        let next_qkv_fused: Vec<Option<FusedAct>> = (0..model.layers.len())
+            .map(|index| {
+                let next = model.layers.get(index + 1)?;
+                if !cfg.hidden_size.is_multiple_of(256) {
+                    return None;
+                }
+                fused_act_kind(&core, &[&next.q, &next.k, &next.v], cfg.hidden_size, Some(4096))
+                    .filter(|_| fits_shared_scratch(&core, &[&next.q], act_scratch_bytes, chunk))
+            })
+            .collect();
+
+        // 全部层都融合 silu→down 时 activated 无人绑定，只留 16 字节占位
+        //（7B 省 ~7-14 MiB VRAM）。
+        let activated = if down_fused.iter().any(Option::is_none) {
+            storage_buffer(
+                &core.device,
+                "hy-mt3-activated",
+                cfg.feed_forward_size * chunk * 4,
+                BufferUsages::COPY_DST,
+            )
+        } else {
+            storage_buffer(&core.device, "hy-mt3-activated", 16, BufferUsages::COPY_DST)
+        };
+
         let output = WgpuLinear::new_with_scratch(
             core.clone(),
             model,
@@ -243,7 +374,55 @@ impl WgpuBackend {
             &core.scratch_rw,
         );
 
+        // 共享 per-pass OpParams：rope_q / rope_kv / attention(decode+prefill) 的
+        // 参数在所有层完全相同（除 position / tokens，逐块只写一次），4 份 uniform
+        // 让 32 层的 rope_q + rope_kv + kv.attention 全部共享。
+        let qkv_token_stride = qkv_stride / chunk;
+        let rope_q_params = core.create_op_params(OpParams::full(
+            cfg.head_dim as u32 | ((cfg.head_count as u32) << 16),
+            0,
+            0,
+            cfg.rope_theta.to_bits(),
+            cfg.rms_norm_eps.to_bits(),
+            0,
+            qkv_token_stride as u32,
+            cfg.query_size() as u32,
+        ));
+        let rope_kv_params = core.create_op_params(OpParams::full(
+            cfg.head_dim as u32 | ((cfg.kv_head_count as u32) << 16),
+            capacity as u32,
+            0,
+            cfg.query_size() as u32,
+            cfg.rms_norm_eps.to_bits(),
+            qkv_token_stride as u32,
+            0,
+            0,
+        ));
+        let attn_decode_params = core.create_op_params(OpParams::full(
+            cfg.head_dim as u32,
+            cfg.head_count as u32,
+            cfg.kv_head_count as u32,
+            capacity as u32,
+            0,
+            cfg.query_size() as u32,
+            (cfg.head_count * capacity) as u32,
+            0,
+        ));
+        let attn_prefill_params = core.create_op_params(OpParams::full(
+            cfg.head_dim as u32,
+            cfg.head_count as u32,
+            cfg.kv_head_count as u32,
+            capacity as u32,
+            0,
+            cfg.query_size() as u32,
+            0,
+            0,
+        ));
+
         let mut layers = Vec::with_capacity(model.layers.len());
+        // 上一层 residual_next 是否融合：决定本层 qkv 是否直接读 scratch 里的
+        // 打包激活。第 0 层永远 false（读 initial_norm 写的 F32 norm）。
+        let mut prev_res_fused = false;
         for (index, layer) in model.layers.iter().enumerate() {
             let current = 0;
             let next = 1;
@@ -274,11 +453,19 @@ impl WgpuBackend {
                 chunk,
                 Some(&activation_scratch),
             )?;
+            // 融合路径的 down 直接读 activation_scratch 里的打包激活；其
+            // activation bind group（绑定 input）不再被 dispatch，绑一个
+            // 16 字节占位避免与 binding 2 的共享 scratch 别名冲突。
+            let down_input = if down_fused[index].is_some() {
+                &core.dummy_u32
+            } else {
+                &activated
+            };
             let down = WgpuLinear::new_with_scratch(
                 core.clone(),
                 model,
                 &layer.down,
-                &activated,
+                down_input,
                 &projected,
                 chunk,
                 Some(&activation_scratch),
@@ -292,97 +479,143 @@ impl WgpuBackend {
                 .map(|next| &next.attn_norm)
                 .unwrap_or(&model.output_norm);
             let next_norm = weight_buffer(&core, next_norm_data);
-            let rope_q = core.op(
+            let rope_q = core.op_with_params(
                 "rope_norm",
-                OpParams::full(
-                    cfg.head_dim as u32 | ((cfg.head_count as u32) << 16),
-                    0,
-                    0,
-                    cfg.rope_theta.to_bits(),
-                    cfg.rms_norm_eps.to_bits(),
-                    0,
-                    qkv_stride as u32,
-                    cfg.query_size() as u32,
-                ),
+                rope_q_params.clone(),
                 &qkv,
                 &core.scratch,
                 &q_norm,
                 &query,
                 &core.scratch_rw,
             );
-            let rope_k = core.op(
-                "rope_norm",
-                OpParams::full(
-                    cfg.head_dim as u32 | ((cfg.kv_head_count as u32) << 16),
-                    0,
-                    0,
-                    cfg.rope_theta.to_bits(),
-                    cfg.rms_norm_eps.to_bits(),
-                    cfg.query_size() as u32,
-                    qkv_stride as u32,
-                    cfg.kv_size() as u32,
-                ),
+            let kv = KvCache::new(
+                &core,
+                cfg,
+                capacity,
+                &query,
+                &attn_decode_params,
+                &attn_prefill_params,
+                &attention,
+            )?;
+            // 融合版：K 过 RoPE+RMSNorm 后与 V 一起直接写进 kv_cache，
+            // 省掉 key F32 中转与一次全局往返。
+            let rope_kv = core.op_with_params(
+                "rope_kv_write",
+                rope_kv_params.clone(),
                 &qkv,
                 &core.scratch,
                 &k_norm,
-                &key,
+                kv.buffer(),
                 &core.scratch_rw,
             );
-            let kv = KvCache::new(&core, cfg, capacity, &query, &key, &qkv, &attention)?;
-            let residual_ffn = core.op(
-                "residual_norm",
-                OpParams::full(
-                    cfg.hidden_size as u32,
-                    cfg.rms_norm_eps.to_bits(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    cfg.hidden_size as u32,
-                    0,
-                ),
-                &hidden[current],
-                &projected,
-                &ffn_norm,
-                &hidden[next],
-                &norm,
-            );
-            let residual_next = core.op(
-                "residual_norm",
-                OpParams::full(
-                    cfg.hidden_size as u32,
-                    cfg.rms_norm_eps.to_bits(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    cfg.hidden_size as u32,
-                    0,
-                ),
-                &hidden[next],
-                &projected,
-                &next_norm,
-                &hidden[current],
-                &norm,
-            );
-            let silu = core.op(
-                "silu_mul",
-                OpParams::full(
-                    cfg.feed_forward_size as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                    cfg.feed_forward_size as u32,
-                    cfg.feed_forward_size as u32,
-                    0,
-                ),
-                &gate_up,
-                &core.scratch,
-                &core.scratch,
-                &activated,
-                &core.scratch_rw,
-            );
+            let residual_ffn = if let Some(kind) = gate_up_fused[index] {
+                core.op(
+                    kind.residual_entry(),
+                    OpParams::full(
+                        cfg.hidden_size as u32,
+                        cfg.rms_norm_eps.to_bits(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        cfg.hidden_size as u32,
+                        0,
+                    ),
+                    &hidden[current],
+                    &projected,
+                    &ffn_norm,
+                    &hidden[next],
+                    &activation_scratch,
+                )
+            } else {
+                core.op(
+                    "residual_norm",
+                    OpParams::full(
+                        cfg.hidden_size as u32,
+                        cfg.rms_norm_eps.to_bits(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        cfg.hidden_size as u32,
+                        0,
+                    ),
+                    &hidden[current],
+                    &projected,
+                    &ffn_norm,
+                    &hidden[next],
+                    &norm,
+                )
+            };
+            let residual_next = if let Some(kind) = next_qkv_fused[index] {
+                core.op(
+                    kind.residual_entry(),
+                    OpParams::full(
+                        cfg.hidden_size as u32,
+                        cfg.rms_norm_eps.to_bits(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        cfg.hidden_size as u32,
+                        0,
+                    ),
+                    &hidden[next],
+                    &projected,
+                    &next_norm,
+                    &hidden[current],
+                    &activation_scratch,
+                )
+            } else {
+                core.op(
+                    "residual_norm",
+                    OpParams::full(
+                        cfg.hidden_size as u32,
+                        cfg.rms_norm_eps.to_bits(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        cfg.hidden_size as u32,
+                        0,
+                    ),
+                    &hidden[next],
+                    &projected,
+                    &next_norm,
+                    &hidden[current],
+                    &norm,
+                )
+            };
+            let silu = if let Some(kind) = down_fused[index] {
+                core.op(
+                    kind.silu_entry(),
+                    OpParams::full(cfg.feed_forward_size as u32, 0, 0, 0, 0, 0, 0, 0),
+                    &gate_up,
+                    &core.scratch,
+                    &core.scratch,
+                    &activation_scratch,
+                    &core.scratch_rw,
+                )
+            } else {
+                core.op(
+                    "silu_mul",
+                    OpParams::full(
+                        cfg.feed_forward_size as u32,
+                        0,
+                        0,
+                        0,
+                        0,
+                        cfg.feed_forward_size as u32,
+                        cfg.feed_forward_size as u32,
+                        0,
+                    ),
+                    &gate_up,
+                    &core.scratch,
+                    &core.scratch,
+                    &activated,
+                    &core.scratch_rw,
+                )
+            };
             layers.push(GpuLayer {
                 qkv: qkv_linear,
                 o,
@@ -390,11 +623,16 @@ impl WgpuBackend {
                 down,
                 kv,
                 rope_q,
-                rope_k,
+                rope_kv,
                 residual_ffn,
                 residual_next,
                 silu,
+                qkv_prequantized: prev_res_fused,
+                gate_up_prequantized: gate_up_fused[index].is_some(),
+                down_prequantized: down_fused[index].is_some(),
+                silu_fused: down_fused[index],
             });
+            prev_res_fused = next_qkv_fused[index].is_some();
             // 加载期 write_buffer 只进 staging，真正上传发生在下一次 submit。按层 submit
             // 一次，把 5 GB 权重拆成 32 份，避免单个 submit 卡住几秒撞上 Windows 2 秒
             // TDR（7B 模型此前就是被这一个提交打死的）。
@@ -431,7 +669,6 @@ impl WgpuBackend {
             last_norm,
             qkv,
             query,
-            key,
             attention,
             projected,
             gate_up,
@@ -439,6 +676,10 @@ impl WgpuBackend {
             _activation_scratch: activation_scratch,
             logits,
             readback,
+            rope_q_params,
+            rope_kv_params,
+            attn_decode_params,
+            attn_prefill_params,
             capacity,
             chunk,
             step,
@@ -505,18 +746,89 @@ impl WgpuBackend {
         let count = tokens.len();
         let hidden = cfg.hidden_size;
         let mut embeddings = vec![0.0f32; count * hidden];
-        for (index, token) in tokens.iter().enumerate() {
-            model.embedding(
-                *token,
-                &mut embeddings[index * hidden..(index + 1) * hidden],
-            )?;
+        if count >= 16 {
+            // 多 token prefill 的 embedding 反量化按 token 并行（纯 CPU 读 mmap + 写本地 slot）。
+            embeddings
+                .par_chunks_mut(hidden)
+                .zip(tokens.par_iter())
+                .try_for_each(|(slot, &token)| model.embedding(token, slot))?;
+        } else {
+            for (index, token) in tokens.iter().enumerate() {
+                model.embedding(
+                    *token,
+                    &mut embeddings[index * hidden..(index + 1) * hidden],
+                )?;
+            }
         }
         self.core
             .queue
             .write_buffer(&self.hidden[0], 0, bytemuck::cast_slice(&embeddings));
 
+        // 共享 per-pass params：整个层循环里所有层共用这 4 份 uniform，每块只写
+        // 一次（旧版是每层 4 次 set_params = 128 次 write_buffer / 块）。
+        self.core.queue.write_buffer(
+            &self.rope_q_params,
+            0,
+            bytemuck::bytes_of(&OpParams::full(
+                cfg.head_dim as u32 | ((cfg.head_count as u32) << 16),
+                0,
+                position as u32,
+                cfg.rope_theta.to_bits(),
+                cfg.rms_norm_eps.to_bits(),
+                0,
+                self.qkv_stride as u32,
+                cfg.query_size() as u32,
+            )),
+        );
+        self.core.queue.write_buffer(
+            &self.rope_kv_params,
+            0,
+            bytemuck::bytes_of(&OpParams::full(
+                cfg.head_dim as u32 | ((cfg.kv_head_count as u32) << 16),
+                self.capacity as u32,
+                position as u32,
+                cfg.query_size() as u32,
+                cfg.rms_norm_eps.to_bits(),
+                self.qkv_stride as u32,
+                0,
+                0,
+            )),
+        );
+        if count > 1 {
+            self.core.queue.write_buffer(
+                &self.attn_prefill_params,
+                0,
+                bytemuck::bytes_of(&OpParams::full(
+                    cfg.head_dim as u32,
+                    cfg.head_count as u32,
+                    cfg.kv_head_count as u32,
+                    self.capacity as u32,
+                    position as u32,
+                    cfg.query_size() as u32,
+                    count as u32,
+                    0,
+                )),
+            );
+        } else {
+            self.core.queue.write_buffer(
+                &self.attn_decode_params,
+                0,
+                bytemuck::bytes_of(&OpParams::full(
+                    cfg.head_dim as u32,
+                    cfg.head_count as u32,
+                    cfg.kv_head_count as u32,
+                    self.capacity as u32,
+                    position as u32,
+                    cfg.query_size() as u32,
+                    (cfg.head_count * self.capacity) as u32,
+                    0,
+                )),
+            );
+        }
+
         const LAYER_LABELS: [&str; 10] = [
-            "qkv", "rope_q", "rope_k", "kv", "o", "res_ffn", "gate_up", "silu", "down", "res_next",
+            "qkv", "rope_q", "rope_kv", "attn", "o", "res_ffn", "gate_up", "silu", "down",
+            "res_next",
         ];
         let mut labels: Vec<&'static str> = Vec::new();
         if self.core.profiler.is_some() {
@@ -552,57 +864,44 @@ impl WgpuBackend {
             self.initial_norm.record_xy(&mut pass, 1, count as u32);
             for layer in &self.layers {
                 mark!();
-                layer.qkv.record(&mut pass, count);
-                layer.rope_q.set_params(
-                    &self.core,
-                    OpParams::full(
-                        cfg.head_dim as u32 | ((cfg.head_count as u32) << 16),
-                        0,
-                        position as u32,
-                        cfg.rope_theta.to_bits(),
-                        cfg.rms_norm_eps.to_bits(),
-                        0,
-                        self.qkv_stride as u32,
-                        cfg.query_size() as u32,
-                    ),
-                );
-                layer.rope_k.set_params(
-                    &self.core,
-                    OpParams::full(
-                        cfg.head_dim as u32 | ((cfg.kv_head_count as u32) << 16),
-                        0,
-                        position as u32,
-                        cfg.rope_theta.to_bits(),
-                        cfg.rms_norm_eps.to_bits(),
-                        cfg.query_size() as u32,
-                        self.qkv_stride as u32,
-                        cfg.kv_size() as u32,
-                    ),
-                );
+                if layer.qkv_prequantized {
+                    // 上一层 residual_next 已把打包激活写进 scratch。
+                    layer.qkv.record_prequantized(&mut pass, count);
+                } else {
+                    layer.qkv.record(&mut pass, count);
+                }
                 mark!();
                 layer
                     .rope_q
                     .record_xy(&mut pass, cfg.head_count as u32, count as u32);
                 mark!();
                 layer
-                    .rope_k
+                    .rope_kv
                     .record_xy(&mut pass, cfg.kv_head_count as u32, count as u32);
                 mark!();
-                layer.kv.record(&mut pass, &self.core, position, count);
+                layer.kv.record(&mut pass, count);
                 mark!();
                 layer.o.record(&mut pass, count);
                 mark!();
                 layer.residual_ffn.record_xy(&mut pass, 1, count as u32);
                 mark!();
-                layer.gate_up.record(&mut pass, count);
+                if layer.gate_up_prequantized {
+                    layer.gate_up.record_prequantized(&mut pass, count);
+                } else {
+                    layer.gate_up.record(&mut pass, count);
+                }
                 mark!();
-                layer.silu.record_xy(
-                    &mut pass,
-                    (cfg.feed_forward_size as u32).div_ceil(64),
-                    count as u32,
-                );
+                let silu_blocks = match layer.silu_fused {
+                    Some(kind) => kind.silu_blocks(cfg.feed_forward_size as u32),
+                    None => (cfg.feed_forward_size as u32).div_ceil(64),
+                };
+                layer.silu.record_xy(&mut pass, silu_blocks, count as u32);
                 mark!();
-                layer.down.record(&mut pass, count);
+                if layer.down_prequantized {
+                    layer.down.record_prequantized(&mut pass, count);
+                } else {
+                    layer.down.record(&mut pass, count);
+                }
                 mark!();
                 layer.residual_next.record_xy(&mut pass, 1, count as u32);
             }

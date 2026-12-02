@@ -1,85 +1,43 @@
 use anyhow::Result;
 use wgpu::{Buffer, BufferUsages, ComputePass};
 
-use super::device::{storage_buffer, GpuOp, OpParams, WgpuCore};
+use super::device::{GpuOp, WgpuCore};
 use crate::model::ModelConfig;
 
 pub(super) struct KvCache {
-    _buffer: Buffer,
-    write: GpuOp,
+    buffer: Buffer,
     attention: GpuOp,
     attention_prefill: GpuOp,
-    capacity: usize,
-    config: ModelConfig,
-    query_size: usize,
-    kvkv: usize,
+    head_count: u32,
 }
 
 impl KvCache {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         core: &WgpuCore,
         config: &ModelConfig,
         capacity: usize,
         query: &Buffer,
-        key: &Buffer,
-        value: &Buffer,
+        attn_decode_params: &Buffer,
+        attn_prefill_params: &Buffer,
         output: &Buffer,
     ) -> Result<Self> {
         let bytes = config.kv_head_count * capacity * config.head_dim * 2 * 2;
         let buffer = storage_buffer(&core.device, "hy-mt3-kv-f16", bytes, BufferUsages::COPY_DST);
-        let query_size = config.query_size();
-        let kv_size = config.kv_size();
-        let qkv_size = query_size + kv_size * 2;
-        let write = core.op(
-            "kv_write",
-            OpParams::full(
-                config.head_dim as u32,
-                config.kv_head_count as u32,
-                capacity as u32,
-                0,
-                kv_size as u32,
-                (query_size + kv_size) as u32,
-                qkv_size as u32,
-                0,
-            ),
-            key,
-            value,
-            &core.scratch,
-            &buffer,
-            &core.scratch_rw,
-        );
-        let attention = core.op(
+        // attention 的 params（position / tokens）在每块 forward 前由调用方写一次
+        // 共享的 uniform buffer，所有层共用，KvCache::record 里零 write_buffer。
+        let attention = core.op_with_params(
             "attention",
-            OpParams::full(
-                config.head_dim as u32,
-                config.head_count as u32,
-                config.kv_head_count as u32,
-                capacity as u32,
-                0,
-                query_size as u32,
-                (config.head_count * capacity) as u32,
-                0,
-            ),
+            attn_decode_params.clone(),
             query,
             &buffer,
             &core.scratch,
             output,
             &core.scratch_rw,
         );
-        // prefill 的 g（tokens）在 record 时才确定，这里先置 0 占位。
-        let attention_prefill = core.op(
+        // prefill 的 g（tokens）在 forward 前随共享 params 一起写入。
+        let attention_prefill = core.op_with_params(
             "attention_prefill",
-            OpParams::full(
-                config.head_dim as u32,
-                config.head_count as u32,
-                config.kv_head_count as u32,
-                capacity as u32,
-                0,
-                query_size as u32,
-                0,
-                0,
-            ),
+            attn_prefill_params.clone(),
             query,
             &buffer,
             &core.scratch,
@@ -87,80 +45,36 @@ impl KvCache {
             &core.scratch_rw,
         );
         Ok(Self {
-            _buffer: buffer,
-            write,
+            buffer,
             attention,
             attention_prefill,
-            capacity,
-            config: config.clone(),
-            query_size,
-            kvkv: qkv_size,
+            head_count: config.head_count as u32,
         })
     }
 
-    pub(super) fn record(
-        &self,
-        pass: &mut ComputePass<'_>,
-        core: &WgpuCore,
-        position: usize,
-        tokens: usize,
-    ) {
+    pub(super) fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// 只 dispatch attention / attention_prefill；params 由调用方在层循环前写进
+    /// 共享 uniform（见 WgpuBackend::forward_chunk_inner）。
+    pub(super) fn record(&self, pass: &mut ComputePass<'_>, tokens: usize) {
         let tokens = tokens as u32;
-        let kv_size = self.config.kv_size();
-        self.write.set_params(
-            core,
-            OpParams::full(
-                self.config.head_dim as u32,
-                self.config.kv_head_count as u32,
-                self.capacity as u32,
-                position as u32,
-                kv_size as u32,
-                self.query_size as u32 + kv_size as u32,
-                self.kvkv as u32,
-                0,
-            ),
-        );
-        self.write.record_xy(
-            pass,
-            ((self.config.kv_head_count * self.config.head_dim / 2) as u32).div_ceil(64),
-            tokens,
-        );
         if tokens > 1 {
             // prefill：BQ=16 个 query token 一个 workgroup，复用 coalesced 装载的 K/V tile。
-            self.attention_prefill.set_params(
-                core,
-                OpParams::full(
-                    self.config.head_dim as u32,
-                    self.config.head_count as u32,
-                    self.config.kv_head_count as u32,
-                    self.capacity as u32,
-                    position as u32,
-                    self.query_size as u32,
-                    tokens,
-                    0,
-                ),
-            );
-            self.attention_prefill.record_xy(
-                pass,
-                self.config.head_count as u32,
-                tokens.div_ceil(16),
-            );
+            self.attention_prefill
+                .record_xy(pass, self.head_count, tokens.div_ceil(16));
         } else {
-            self.attention.set_params(
-                core,
-                OpParams::full(
-                    self.config.head_dim as u32,
-                    self.config.head_count as u32,
-                    self.config.kv_head_count as u32,
-                    self.capacity as u32,
-                    position as u32,
-                    self.query_size as u32,
-                    (self.config.head_count * self.capacity) as u32,
-                    0,
-                ),
-            );
-            self.attention
-                .record_xy(pass, self.config.head_count as u32, tokens);
+            self.attention.record_xy(pass, self.head_count, tokens);
         }
     }
+}
+
+fn storage_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: usize,
+    extra: BufferUsages,
+) -> Buffer {
+    super::device::storage_buffer(device, label, size, extra)
 }

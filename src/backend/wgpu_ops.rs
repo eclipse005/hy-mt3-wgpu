@@ -1,6 +1,7 @@
 pub fn shader_source() -> String {
     format!(
-        "{}\n{}",
+        "{}{}\n{}",
+        super::wgsl_common::HALF_TO_F32,
         super::wgsl_common::F32_TO_F16,
         r#"
 // 所有 per-token 张量都是 [tokens][stride] 连续布局，token 索引走 workgroup_id.y。
@@ -27,6 +28,15 @@ var<workgroup> q_smem: array<vec2<f32>, 64>;
 var<workgroup> shared_scores: array<f32, 64>;
 var<workgroup> shared_max: array<f32, 64>;
 var<workgroup> shared_sum: array<f32, 256>;
+// 融合 kernel（single-pass norm / silu_mul / residual_norm + 量化）专用的工作组
+// scratch。naga/SPIR-V 只给每个 entry point 实际引用到的 var<workgroup> 分配，
+// 单个 kernel 不会因为别的 kernel 用了大数组而多占 smem。
+var<workgroup> norm_buf: array<f32, 4096>;
+var<workgroup> shared_amax_ops: array<f32, 256>;
+var<workgroup> shared_max_ops: array<f32, 256>;
+var<workgroup> shared_q_ops: array<i32, 256>;
+var<workgroup> shared_d_ops: f32;
+var<workgroup> shared_id_ops: f32;
 // attention_prefill 的分块 smem：32x65 K/V tile + 16x64 Q tile + 16x32 p + 16x16 归约。
 var<workgroup> pf_kv_smem: array<u32, 2080>;
 var<workgroup> pf_q_smem: array<vec2<f32>, 1024>;
@@ -45,25 +55,51 @@ fn as_f32(bits: u32) -> f32 {
     return bitcast<f32>(bits);
 }
 
+// Rust/llama.cpp 的 round 是 ties-away-from-zero，WGSL round 是 ties-to-even，必须手写。
+fn nearest_int(value: f32) -> i32 {
+    let bits = bitcast<u32>(value + 12582912.0);
+    return i32(bits & 0x007fffffu) - 0x00400000;
+}
+
 // params: a=dim, b=eps_bits, g=token stride
 @compute @workgroup_size(256, 1, 1)
 fn rms_norm(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let dim = params.a;
     let base = group.y * params.g;
-    var local_sum = 0.0;
-    for (var i = lane; i < dim; i += 256u) {
-        let value = f32_at(base + i);
-        local_sum += value * value;
-    }
-    shared_sum[lane] = local_sum;
-    workgroupBarrier();
-    for (var stride = 128u; stride > 0u; stride >>= 1u) {
-        if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+    if (dim <= 4096u) {
+        // 单 pass：全局只读一遍，中间值缓存进 norm_buf，省掉第二遍全局读。
+        var local_sum = 0.0;
+        for (var i = lane; i < dim; i += 256u) {
+            let v = f32_at(base + i);
+            norm_buf[i] = v;
+            local_sum += v * v;
+        }
+        shared_sum[lane] = local_sum;
         workgroupBarrier();
-    }
-    let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
-    for (var i = lane; i < dim; i += 256u) {
-        output0[base + i] = bitcast<u32>(f32_at(base + i) * inv * f32_weight(i));
+        for (var stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+            workgroupBarrier();
+        }
+        let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
+        for (var i = lane; i < dim; i += 256u) {
+            output0[base + i] = bitcast<u32>(norm_buf[i] * inv * f32_weight(i));
+        }
+    } else {
+        var local_sum = 0.0;
+        for (var i = lane; i < dim; i += 256u) {
+            let value = f32_at(base + i);
+            local_sum += value * value;
+        }
+        shared_sum[lane] = local_sum;
+        workgroupBarrier();
+        for (var stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+            workgroupBarrier();
+        }
+        let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
+        for (var i = lane; i < dim; i += 256u) {
+            output0[base + i] = bitcast<u32>(f32_at(base + i) * inv * f32_weight(i));
+        }
     }
 }
 
@@ -72,22 +108,43 @@ fn rms_norm(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_i
 fn residual_norm(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let dim = params.a;
     let base = group.y * params.g;
-    var local_sum = 0.0;
-    for (var i = lane; i < dim; i += 256u) {
-        let value = f32_at(base + i) + bitcast<f32>(input1[base + i]);
-        local_sum += value * value;
-    }
-    shared_sum[lane] = local_sum;
-    workgroupBarrier();
-    for (var stride = 128u; stride > 0u; stride >>= 1u) {
-        if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+    if (dim <= 4096u) {
+        // 单 pass：hidden 和只算一遍，缓存进 norm_buf，省掉第二遍全局读。
+        var local_sum = 0.0;
+        for (var i = lane; i < dim; i += 256u) {
+            let v = f32_at(base + i) + bitcast<f32>(input1[base + i]);
+            output0[base + i] = bitcast<u32>(v);
+            norm_buf[i] = v;
+            local_sum += v * v;
+        }
+        shared_sum[lane] = local_sum;
         workgroupBarrier();
-    }
-    let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
-    for (var i = lane; i < dim; i += 256u) {
-        let value = f32_at(base + i) + bitcast<f32>(input1[base + i]);
-        output0[base + i] = bitcast<u32>(value);
-        output1[base + i] = bitcast<u32>(value * inv * f32_weight(i));
+        for (var stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+            workgroupBarrier();
+        }
+        let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
+        for (var i = lane; i < dim; i += 256u) {
+            output1[base + i] = bitcast<u32>(norm_buf[i] * inv * f32_weight(i));
+        }
+    } else {
+        var local_sum = 0.0;
+        for (var i = lane; i < dim; i += 256u) {
+            let value = f32_at(base + i) + bitcast<f32>(input1[base + i]);
+            local_sum += value * value;
+        }
+        shared_sum[lane] = local_sum;
+        workgroupBarrier();
+        for (var stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+            workgroupBarrier();
+        }
+        let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
+        for (var i = lane; i < dim; i += 256u) {
+            let value = f32_at(base + i) + bitcast<f32>(input1[base + i]);
+            output0[base + i] = bitcast<u32>(value);
+            output1[base + i] = bitcast<u32>(value * inv * f32_weight(i));
+        }
     }
 }
 
@@ -118,20 +175,110 @@ fn rope_norm(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_
     let base = token * params.g + params.f + head * dim;
     let out_base = token * params.h + head * dim;
     let half = dim / 2u;
-    var local_sum = 0.0;
-    for (var j = lane; j < dim; j += 128u) {
-        let value = rope_value(base, j, half, position);
-        local_sum += value * value;
-    }
-    shared_sum[lane] = local_sum;
-    workgroupBarrier();
-    for (var stride = 64u; stride > 0u; stride >>= 1u) {
-        if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+    if (dim <= 128u) {
+        // 单 pass：每个 lane 只调一次 rope_value，树归约出 inv 后直接写。
+        var val = 0.0;
+        if (lane < dim) {
+            val = rope_value(base, lane, half, position);
+        }
+        shared_sum[lane] = val * val;
         workgroupBarrier();
+        for (var stride = 64u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+            workgroupBarrier();
+        }
+        let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.e));
+        if (lane < dim) {
+            output0[out_base + lane] = bitcast<u32>(val * inv * f32_weight(lane));
+        }
+    } else {
+        var local_sum = 0.0;
+        for (var j = lane; j < dim; j += 128u) {
+            let value = rope_value(base, j, half, position);
+            local_sum += value * value;
+        }
+        shared_sum[lane] = local_sum;
+        workgroupBarrier();
+        for (var stride = 64u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+            workgroupBarrier();
+        }
+        let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.e));
+        for (var j = lane; j < dim; j += 128u) {
+            output0[out_base + j] = bitcast<u32>(rope_value(base, j, half, position) * inv * f32_weight(j));
+        }
     }
-    let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.e));
-    for (var j = lane; j < dim; j += 128u) {
-        output0[out_base + j] = bitcast<u32>(rope_value(base, j, half, position) * inv * f32_weight(j));
+}
+
+// 融合 rope_norm_k + kv_write：一次读完 qkv 里的 K/V，K 过 RoPE + per-head
+// RMSNorm，然后 K/V 直接打成 F16 写进 kv_cache——省掉 key F32 中转 buffer、
+// 一次全局往返和一次独立 dispatch。
+// params: a=head_dim | kv_heads<<16, b=capacity, c=position0,
+//         d=query_size（K 在 token 内的偏移；V = d + kv_heads*dim）,
+//         e=eps_bits, f=qkv token stride（input0 = qkv）
+@compute @workgroup_size(128, 1, 1)
+fn rope_kv_write(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let dim = params.a & 0xffffu;
+    let kv_heads = params.a >> 16u;
+    let head = group.x;
+    if (head >= kv_heads) { return; }
+    let token = group.y;
+    let position = params.c + token;
+    let half = dim / 2u;
+    let k_base = token * params.f + params.d + head * dim;
+    let v_head_in = token * params.f + params.d + kv_heads * dim + head * dim;
+    let stride_words = params.b * half;
+    let region = kv_heads * stride_words;
+    let kv_base = head * stride_words + position * half;
+    if (dim <= 128u) {
+        // 单 pass：每个 lane 算一次 rope_value，128-lane 树归约出 inv，复用
+        // shared_sum 交换相邻的 normed K 再打包成 F16。
+        var val = 0.0;
+        if (lane < dim) {
+            val = rope_value(k_base, lane, half, position);
+        }
+        shared_sum[lane] = val * val;
+        workgroupBarrier();
+        for (var stride = 64u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+            workgroupBarrier();
+        }
+        let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.e));
+        // 所有 lane 读走 shared_sum[0] 之后才能覆写它交换 normed K。
+        workgroupBarrier();
+        if (lane < dim) {
+            shared_sum[lane] = val * inv * f32_weight(lane);
+        }
+        workgroupBarrier();
+        if (lane < half) {
+            let k_packed = f32_to_f16_bits(shared_sum[lane * 2u])
+                | (f32_to_f16_bits(shared_sum[lane * 2u + 1u]) << 16u);
+            let v_packed = f32_to_f16_bits(f32_at(v_head_in + lane * 2u))
+                | (f32_to_f16_bits(f32_at(v_head_in + lane * 2u + 1u)) << 16u);
+            output0[kv_base + lane] = k_packed;
+            output0[region + kv_base + lane] = v_packed;
+        }
+    } else {
+        var local_sum = 0.0;
+        for (var j = lane; j < dim; j += 128u) {
+            let value = rope_value(k_base, j, half, position);
+            local_sum += value * value;
+        }
+        shared_sum[lane] = local_sum;
+        workgroupBarrier();
+        for (var stride = 64u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+            workgroupBarrier();
+        }
+        let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.e));
+        for (var j = lane; j < half; j += 128u) {
+            let k0 = rope_value(k_base, j * 2u, half, position) * inv * f32_weight(j * 2u);
+            let k1 = rope_value(k_base, j * 2u + 1u, half, position) * inv * f32_weight(j * 2u + 1u);
+            let v0 = f32_at(v_head_in + j * 2u);
+            let v1 = f32_at(v_head_in + j * 2u + 1u);
+            output0[kv_base + j] = f32_to_f16_bits(k0) | (f32_to_f16_bits(k1) << 16u);
+            output0[region + kv_base + j] = f32_to_f16_bits(v0) | (f32_to_f16_bits(v1) << 16u);
+        }
     }
 }
 
@@ -448,6 +595,368 @@ fn silu_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
     let gate = bitcast<f32>(input0[token * 2u * params.g + index]);
     let up = bitcast<f32>(input0[token * 2u * params.g + params.a + index]);
     output0[token * params.g + index] = bitcast<u32>(gate / (1.0 + exp(-gate)) * up);
+}
+
+// ==== 融合 silu_mul + 激活量化 ====
+// 绑定：input0 = gate_up（token stride = 2*params.a，gate [0..a)，up [a..2a)），
+//       output0 = activation_scratch。params: a = ffn。
+// 归约 / 打包逻辑与 wgpu_activation 的对应 kernel 逐位一致。
+
+@compute @workgroup_size(32, 1, 1)
+fn silu_mul_q8_0(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let ffn = params.a;
+    let block = group.x;
+    let token = group.y;
+    let in_base = token * 2u * ffn + block * 32u + lane;
+    let gate = f32_at(in_base);
+    let up = f32_at(in_base + ffn);
+    let value = gate / (1.0 + exp(-gate)) * up;
+    shared_amax_ops[lane] = abs(value);
+    workgroupBarrier();
+    for (var stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            shared_amax_ops[lane] = max(shared_amax_ops[lane], shared_amax_ops[lane + stride]);
+        }
+        workgroupBarrier();
+    }
+    if (lane == 0u) {
+        let d = shared_amax_ops[0] / 127.0;
+        shared_id_ops = select(0.0, 1.0 / d, d != 0.0);
+        // pack2x16float 在本驱动上不是 RTNE，与 Rust f16::from_f32 不一致，改用显式转换。
+        shared_d_ops = half_to_f32(f32_to_f16_bits(d));
+    }
+    workgroupBarrier();
+    let scaled = value * shared_id_ops;
+    let rounded = trunc(scaled + select(-0.5, 0.5, scaled >= 0.0));
+    shared_q_ops[lane] = clamp(i32(rounded), -127, 127);
+    workgroupBarrier();
+    let packed_base = token * (ffn / 32u) * 12u + block * 12u;
+    if (lane == 0u) {
+        output0[packed_base] = bitcast<u32>(shared_d_ops);
+    }
+    if (lane < 8u) {
+        let idx = lane * 4u;
+        let b0 = u32(shared_q_ops[idx + 0u]) & 0xffu;
+        let b1 = u32(shared_q_ops[idx + 1u]) & 0xffu;
+        let b2 = u32(shared_q_ops[idx + 2u]) & 0xffu;
+        let b3 = u32(shared_q_ops[idx + 3u]) & 0xffu;
+        output0[packed_base + 4u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn silu_mul_q8_k_q4k(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let ffn = params.a;
+    let blocks = ffn / 256u;
+    let block = group.x;
+    let token = group.y;
+    let in_base = token * 2u * ffn + block * 256u + lane * 4u;
+    let g0 = f32_at(in_base + 0u);
+    let g1 = f32_at(in_base + 1u);
+    let g2 = f32_at(in_base + 2u);
+    let g3 = f32_at(in_base + 3u);
+    let u0 = f32_at(in_base + ffn + 0u);
+    let u1 = f32_at(in_base + ffn + 1u);
+    let u2 = f32_at(in_base + ffn + 2u);
+    let u3 = f32_at(in_base + ffn + 3u);
+    let v0 = g0 / (1.0 + exp(-g0)) * u0;
+    let v1 = g1 / (1.0 + exp(-g1)) * u1;
+    let v2 = g2 / (1.0 + exp(-g2)) * u2;
+    let v3 = g3 / (1.0 + exp(-g3)) * u3;
+    var amax = abs(v0);
+    var max_v = v0;
+    if (abs(v1) > amax) { amax = abs(v1); max_v = v1; }
+    if (abs(v2) > amax) { amax = abs(v2); max_v = v2; }
+    if (abs(v3) > amax) { amax = abs(v3); max_v = v3; }
+    shared_amax_ops[lane] = amax;
+    shared_max_ops[lane] = max_v;
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lane < stride && shared_amax_ops[lane + stride] > shared_amax_ops[lane]) {
+            shared_amax_ops[lane] = shared_amax_ops[lane + stride];
+            shared_max_ops[lane] = shared_max_ops[lane + stride];
+        }
+        workgroupBarrier();
+    }
+    if (lane == 0u) {
+        if (shared_amax_ops[0] != 0.0) {
+            shared_id_ops = -127.0 / shared_max_ops[0];
+            shared_d_ops = 1.0 / shared_id_ops;
+        } else {
+            shared_id_ops = 0.0;
+            shared_d_ops = 0.0;
+        }
+    }
+    workgroupBarrier();
+    let id = shared_id_ops;
+    let q0 = clamp(nearest_int(v0 * id), -128, 127);
+    let q1 = clamp(nearest_int(v1 * id), -128, 127);
+    let q2 = clamp(nearest_int(v2 * id), -128, 127);
+    let q3 = clamp(nearest_int(v3 * id), -128, 127);
+    shared_q_ops[lane] = q0 + q1 + q2 + q3;
+    workgroupBarrier();
+    let packed_base = (token * blocks + block) * 76u;
+    let packed_q = (u32(q0) & 0xffu)
+        | ((u32(q1) & 0xffu) << 8u)
+        | ((u32(q2) & 0xffu) << 16u)
+        | ((u32(q3) & 0xffu) << 24u);
+    output0[packed_base + 12u + lane] = packed_q;
+    if (lane == 0u) {
+        output0[packed_base] = bitcast<u32>(shared_d_ops);
+    }
+    if (lane < 8u) {
+        // Q4_K 的子块是 32 元素：8 个 i32 和，与 kernel 的 bsum32 语义一一对应。
+        let b = lane * 8u;
+        let s = shared_q_ops[b + 0u] + shared_q_ops[b + 1u]
+              + shared_q_ops[b + 2u] + shared_q_ops[b + 3u]
+              + shared_q_ops[b + 4u] + shared_q_ops[b + 5u]
+              + shared_q_ops[b + 6u] + shared_q_ops[b + 7u];
+        output0[packed_base + 4u + lane] = bitcast<u32>(s);
+    }
+}
+
+// Q6_K / IQ2_S / IQ3_S 的 dp4a kernel 不读 bsum（Q6_K 权重已用 q6_signed 就地
+// 转换，无需校正项）：与 q4k 版唯一区别是不写 bsum4 / bsum32。
+@compute @workgroup_size(64, 1, 1)
+fn silu_mul_q8_k_nobsum(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let ffn = params.a;
+    let blocks = ffn / 256u;
+    let block = group.x;
+    let token = group.y;
+    let in_base = token * 2u * ffn + block * 256u + lane * 4u;
+    let g0 = f32_at(in_base + 0u);
+    let g1 = f32_at(in_base + 1u);
+    let g2 = f32_at(in_base + 2u);
+    let g3 = f32_at(in_base + 3u);
+    let u0 = f32_at(in_base + ffn + 0u);
+    let u1 = f32_at(in_base + ffn + 1u);
+    let u2 = f32_at(in_base + ffn + 2u);
+    let u3 = f32_at(in_base + ffn + 3u);
+    let v0 = g0 / (1.0 + exp(-g0)) * u0;
+    let v1 = g1 / (1.0 + exp(-g1)) * u1;
+    let v2 = g2 / (1.0 + exp(-g2)) * u2;
+    let v3 = g3 / (1.0 + exp(-g3)) * u3;
+    var amax = abs(v0);
+    var max_v = v0;
+    if (abs(v1) > amax) { amax = abs(v1); max_v = v1; }
+    if (abs(v2) > amax) { amax = abs(v2); max_v = v2; }
+    if (abs(v3) > amax) { amax = abs(v3); max_v = v3; }
+    shared_amax_ops[lane] = amax;
+    shared_max_ops[lane] = max_v;
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lane < stride && shared_amax_ops[lane + stride] > shared_amax_ops[lane]) {
+            shared_amax_ops[lane] = shared_amax_ops[lane + stride];
+            shared_max_ops[lane] = shared_max_ops[lane + stride];
+        }
+        workgroupBarrier();
+    }
+    if (lane == 0u) {
+        if (shared_amax_ops[0] != 0.0) {
+            shared_id_ops = -127.0 / shared_max_ops[0];
+            shared_d_ops = 1.0 / shared_id_ops;
+        } else {
+            shared_id_ops = 0.0;
+            shared_d_ops = 0.0;
+        }
+    }
+    workgroupBarrier();
+    let id = shared_id_ops;
+    let q0 = clamp(nearest_int(v0 * id), -128, 127);
+    let q1 = clamp(nearest_int(v1 * id), -128, 127);
+    let q2 = clamp(nearest_int(v2 * id), -128, 127);
+    let q3 = clamp(nearest_int(v3 * id), -128, 127);
+    let packed_base = (token * blocks + block) * 76u;
+    let packed_q = (u32(q0) & 0xffu)
+        | ((u32(q1) & 0xffu) << 8u)
+        | ((u32(q2) & 0xffu) << 16u)
+        | ((u32(q3) & 0xffu) << 24u);
+    output0[packed_base + 12u + lane] = packed_q;
+    if (lane == 0u) {
+        output0[packed_base] = bitcast<u32>(shared_d_ops);
+    }
+}
+
+// ==== 融合 residual_norm + 激活量化 ====
+// 绑定：input0 = hidden_in，input1 = projected，weight = norm 权重，
+//       output0 = hidden_out，output1 = activation_scratch。
+// params: a = dim（<= 4096，256 的倍数），b = eps_bits，g = token stride。
+// Pass 1 与 single-pass residual_norm 相同：hidden 和只算一遍，缓存进 norm_buf。
+
+@compute @workgroup_size(256, 1, 1)
+fn residual_norm_q8_0(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let dim = params.a;
+    let token = group.y;
+    let base = token * params.g;
+    var local_sum = 0.0;
+    for (var i = lane; i < dim; i += 256u) {
+        let v = f32_at(base + i) + bitcast<f32>(input1[base + i]);
+        output0[base + i] = bitcast<u32>(v);
+        norm_buf[i] = v;
+        local_sum += v * v;
+    }
+    shared_sum[lane] = local_sum;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+        workgroupBarrier();
+    }
+    let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
+    let warp = lane / 32u;
+    let wl = lane % 32u;
+    let w_base = warp * 32u;
+    let q8_blocks = dim / 32u;
+    for (var chunk = 0u; chunk < dim; chunk += 256u) {
+        let idx = chunk + lane;
+        let value = norm_buf[idx] * inv * f32_weight(idx);
+        shared_amax_ops[lane] = abs(value);
+        workgroupBarrier();
+        // 32-lane warp 内树归约：warp w 只碰自己的 32 项。
+        for (var stride = 16u; stride > 0u; stride >>= 1u) {
+            if (wl < stride) {
+                shared_amax_ops[w_base + wl] = max(shared_amax_ops[w_base + wl], shared_amax_ops[w_base + wl + stride]);
+            }
+            workgroupBarrier();
+        }
+        let d_raw = shared_amax_ops[w_base] / 127.0;
+        let id = select(0.0, 1.0 / d_raw, d_raw != 0.0);
+        let scaled = value * id;
+        let rounded = trunc(scaled + select(-0.5, 0.5, scaled >= 0.0));
+        shared_q_ops[lane] = clamp(i32(rounded), -127, 127);
+        workgroupBarrier();
+        let block = (chunk / 32u) + warp;
+        let packed_base = token * q8_blocks * 12u + block * 12u;
+        if (wl == 0u) {
+            output1[packed_base] = bitcast<u32>(half_to_f32(f32_to_f16_bits(d_raw)));
+        }
+        if (wl < 8u) {
+            let b0 = u32(shared_q_ops[w_base + wl * 4u + 0u]) & 0xffu;
+            let b1 = u32(shared_q_ops[w_base + wl * 4u + 1u]) & 0xffu;
+            let b2 = u32(shared_q_ops[w_base + wl * 4u + 2u]) & 0xffu;
+            let b3 = u32(shared_q_ops[w_base + wl * 4u + 3u]) & 0xffu;
+            output1[packed_base + 4u + wl] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        // 下一轮 chunk 复用 shared_amax_ops / shared_q_ops。
+        workgroupBarrier();
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn residual_norm_q8_k_q4k(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let dim = params.a;
+    let token = group.y;
+    let base = token * params.g;
+    var local_sum = 0.0;
+    for (var i = lane; i < dim; i += 256u) {
+        let v = f32_at(base + i) + bitcast<f32>(input1[base + i]);
+        output0[base + i] = bitcast<u32>(v);
+        norm_buf[i] = v;
+        local_sum += v * v;
+    }
+    shared_sum[lane] = local_sum;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+        workgroupBarrier();
+    }
+    let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
+    let q8k_blocks = dim / 256u;
+    for (var blk = 0u; blk < q8k_blocks; blk++) {
+        let idx = blk * 256u + lane;
+        let value = norm_buf[idx] * inv * f32_weight(idx);
+        shared_amax_ops[lane] = abs(value);
+        shared_max_ops[lane] = value;
+        workgroupBarrier();
+        for (var stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lane < stride && shared_amax_ops[lane + stride] > shared_amax_ops[lane]) {
+                shared_amax_ops[lane] = shared_amax_ops[lane + stride];
+                shared_max_ops[lane] = shared_max_ops[lane + stride];
+            }
+            workgroupBarrier();
+        }
+        let amax0 = shared_amax_ops[0];
+        let max0 = shared_max_ops[0];
+        let id = select(0.0, -127.0 / max0, amax0 != 0.0);
+        let d = select(0.0, 1.0 / id, amax0 != 0.0);
+        shared_q_ops[lane] = clamp(nearest_int(value * id), -128, 127);
+        workgroupBarrier();
+        let packed_base = (token * q8k_blocks + blk) * 76u;
+        if (lane == 0u) {
+            output1[packed_base] = bitcast<u32>(d);
+        }
+        if (lane < 64u) {
+            let b0 = u32(shared_q_ops[lane * 4u + 0u]) & 0xffu;
+            let b1 = u32(shared_q_ops[lane * 4u + 1u]) & 0xffu;
+            let b2 = u32(shared_q_ops[lane * 4u + 2u]) & 0xffu;
+            let b3 = u32(shared_q_ops[lane * 4u + 3u]) & 0xffu;
+            output1[packed_base + 12u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        if (lane < 8u) {
+            var s = 0;
+            for (var k = 0u; k < 32u; k++) {
+                s += shared_q_ops[lane * 32u + k];
+            }
+            output1[packed_base + 4u + lane] = bitcast<u32>(s);
+        }
+        // 下一轮 blk 复用 shared_amax_ops / shared_max_ops / shared_q_ops。
+        workgroupBarrier();
+    }
+}
+
+// Q6_K / IQ2_S / IQ3_S 的 dp4a kernel 不读 bsum：与 q4k 版唯一区别是不写 bsum32。
+@compute @workgroup_size(256, 1, 1)
+fn residual_norm_q8_k_nobsum(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let dim = params.a;
+    let token = group.y;
+    let base = token * params.g;
+    var local_sum = 0.0;
+    for (var i = lane; i < dim; i += 256u) {
+        let v = f32_at(base + i) + bitcast<f32>(input1[base + i]);
+        output0[base + i] = bitcast<u32>(v);
+        norm_buf[i] = v;
+        local_sum += v * v;
+    }
+    shared_sum[lane] = local_sum;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) { shared_sum[lane] += shared_sum[lane + stride]; }
+        workgroupBarrier();
+    }
+    let inv = 1.0 / sqrt(shared_sum[0] / f32(dim) + as_f32(params.b));
+    let q8k_blocks = dim / 256u;
+    for (var blk = 0u; blk < q8k_blocks; blk++) {
+        let idx = blk * 256u + lane;
+        let value = norm_buf[idx] * inv * f32_weight(idx);
+        shared_amax_ops[lane] = abs(value);
+        shared_max_ops[lane] = value;
+        workgroupBarrier();
+        for (var stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lane < stride && shared_amax_ops[lane + stride] > shared_amax_ops[lane]) {
+                shared_amax_ops[lane] = shared_amax_ops[lane + stride];
+                shared_max_ops[lane] = shared_max_ops[lane + stride];
+            }
+            workgroupBarrier();
+        }
+        let amax0 = shared_amax_ops[0];
+        let max0 = shared_max_ops[0];
+        let id = select(0.0, -127.0 / max0, amax0 != 0.0);
+        let d = select(0.0, 1.0 / id, amax0 != 0.0);
+        shared_q_ops[lane] = clamp(nearest_int(value * id), -128, 127);
+        workgroupBarrier();
+        let packed_base = (token * q8k_blocks + blk) * 76u;
+        if (lane == 0u) {
+            output1[packed_base] = bitcast<u32>(d);
+        }
+        if (lane < 64u) {
+            let b0 = u32(shared_q_ops[lane * 4u + 0u]) & 0xffu;
+            let b1 = u32(shared_q_ops[lane * 4u + 1u]) & 0xffu;
+            let b2 = u32(shared_q_ops[lane * 4u + 2u]) & 0xffu;
+            let b3 = u32(shared_q_ops[lane * 4u + 3u]) & 0xffu;
+            output1[packed_base + 12u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        // 下一轮 blk 复用 shared_amax_ops / shared_max_ops / shared_q_ops。
+        workgroupBarrier();
+    }
 }
 "#
     )

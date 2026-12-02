@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -61,7 +62,7 @@ fn is_rg16(quant: QuantType, core: &WgpuCore) -> bool {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 struct LinearParams {
     cols: u32,
     rows: u32,
@@ -78,7 +79,7 @@ struct LinearParams {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 struct ReduceParams {
     total_vec4: u32,
     split_k: u32,
@@ -110,6 +111,10 @@ struct GpuChunk {
     tail_params: Buffer,
     /// 与 bind_group 相同的 bindings 1..5，仅 binding 0 指向 tail_params。
     tail_bind_group: BindGroup,
+    /// 上次写进 params / tail_params 的值：write_buffer 是全 pass 提交前生效的
+    /// 全量覆写，值不变时可以整段跳过（省 4 个 CPU 侧 staging 写）。
+    last_params: Cell<LinearParams>,
+    last_tail_params: Cell<LinearParams>,
     weight: Buffer,
     weight_scale: Buffer,
     bind_group: BindGroup,
@@ -118,6 +123,7 @@ struct GpuChunk {
 
 struct SplitKReduce {
     params: Buffer,
+    last_params: Cell<Option<ReduceParams>>,
     bind_group: BindGroup,
 }
 
@@ -130,6 +136,10 @@ struct LinearGroup {
     activation_pipeline: ComputePipeline,
     activation_bind_group: BindGroup,
     activation_blocks: u32,
+    /// activation 绑定的是调用方的共享 scratch（而非私有回退 buffer）：
+    /// record_prequantized 的前置条件——前序融合算子把打包激活直接写进同一块
+    /// scratch，linear 才能读到。
+    uses_shared_act: bool,
 }
 
 pub(super) struct WgpuLinear {
@@ -560,6 +570,7 @@ impl LinearGroup {
         // 一块 activation scratch；调用方给的共享 buffer 够大就直接绑它（零新分配），
         // 否则（如测试）退回私有 buffer。
         let needed_bytes = activation_len * tokens * 4;
+        let uses_shared_act = matches!(shared_activation, Some(buf) if buf.size() as usize >= needed_bytes);
         let activation = match shared_activation {
             Some(buf) if buf.size() as usize >= needed_bytes => buf.clone(),
             _ => storage_buffer(
@@ -781,6 +792,8 @@ impl LinearGroup {
                 params_data,
                 tail_params,
                 tail_bind_group,
+                last_params: Cell::new(params_data),
+                last_tail_params: Cell::new(params_data),
                 weight,
                 weight_scale,
                 bind_group,
@@ -815,6 +828,7 @@ impl LinearGroup {
             });
             Some(SplitKReduce {
                 params: reduce_params,
+                last_params: Cell::new(None),
                 bind_group,
             })
         } else {
@@ -829,6 +843,7 @@ impl LinearGroup {
             activation_pipeline,
             activation_bind_group,
             activation_blocks,
+            uses_shared_act,
         })
     }
 
@@ -858,14 +873,16 @@ impl LinearGroup {
     }
 
     /// MMVQ dispatch：写 params（tokens/tok_offset/split 字段）后按 8 行 x
-    /// 8-token tile 发射。`params_buf`/`bind_group` 由调用方选择——同一 pass 里
-    /// GEMM 主块用 chunk.params、MMVQ 尾块必须用 chunk.tail_params（见 GpuChunk 注释）。
+    /// 8-token tile 发射。`params_buf`/`bind_group`/`last_cell` 由调用方选择——
+    /// 同一 pass 里 GEMM 主块用 chunk.params（last_params）、MMVQ 尾块必须用
+    /// chunk.tail_params（last_tail_params，见 GpuChunk 注释），两个缓存互不污染。
     #[expect(clippy::too_many_arguments)]
     fn dispatch_mmvq(
         &self,
         pass: &mut ComputePass<'_>,
         params_buf: &Buffer,
         bind_group: &BindGroup,
+        last_cell: &Cell<LinearParams>,
         mut params: LinearParams,
         rows: u32,
         tok_offset: u32,
@@ -876,9 +893,12 @@ impl LinearGroup {
         params.tok_offset = tok_offset;
         params.split_k = 1;
         params.split_plane = 0;
-        self.core
-            .queue
-            .write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
+        if last_cell.get() != params {
+            self.core
+                .queue
+                .write_buffer(params_buf, 0, bytemuck::bytes_of(&params));
+            last_cell.set(params);
+        }
         pass.set_bind_group(0, bind_group, &[]);
         pass.set_pipeline(pipeline);
         // 5 种 dp4a 格式统一 16 行重排行组；generic 回退每 workgroup 一行。
@@ -902,9 +922,12 @@ impl LinearGroup {
         params.tok_offset = 0;
         params.split_k = 1;
         params.split_plane = 0;
-        self.core
-            .queue
-            .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
+        if chunk.last_params.get() != params {
+            self.core
+                .queue
+                .write_buffer(&chunk.params, 0, bytemuck::bytes_of(&params));
+            chunk.last_params.set(params);
+        }
         pass.set_bind_group(0, &chunk.bind_group, &[]);
         pass.set_pipeline(
             self.core
@@ -928,7 +951,7 @@ impl LinearGroup {
         let mut params = chunk.params_data;
         params.tokens = tokens;
         params.tok_offset = 0;
-        let allow_split_k = tokens >= GEMM_TOKENS * 2 && std::env::var_os("HY_NO_SPLITK").is_none();
+        let allow_split_k = tokens >= GEMM_TOKENS * 2 && !self.core.no_splitk;
         if self.quant == QuantType::Q8_0 {
             let blocks = chunk.params_data.cols / 32;
             let max_sk = (blocks / (MIN_PAIRS_PER_SPLIT * 2)).clamp(1, MAX_SPLIT_K);
@@ -1008,12 +1031,14 @@ impl LinearGroup {
         }
     }
 
-    fn record(&self, pass: &mut ComputePass<'_>, tokens: u32) {
-        pass.set_pipeline(&self.activation_pipeline);
-        pass.set_bind_group(0, &self.activation_bind_group, &[]);
-        pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
+    fn record_with_activation(&self, pass: &mut ComputePass<'_>, tokens: u32, quantize_input: bool) {
+        if quantize_input {
+            pass.set_pipeline(&self.activation_pipeline);
+            pass.set_bind_group(0, &self.activation_bind_group, &[]);
+            pass.dispatch_workgroups(self.activation_blocks, tokens, 1);
+        }
 
-        let no_gemm = std::env::var_os("HY_NO_GEMM").is_some();
+        let no_gemm = self.core.no_gemm;
         let mmvq = if no_gemm { None } else { self.mmvq_pipeline() };
         let gemm = if no_gemm { None } else { self.gemm_pipeline() };
 
@@ -1031,6 +1056,7 @@ impl LinearGroup {
                         pass,
                         &chunk.params,
                         &chunk.bind_group,
+                        &chunk.last_params,
                         params,
                         rows,
                         0,
@@ -1054,6 +1080,7 @@ impl LinearGroup {
                         pass,
                         &chunk.tail_params,
                         &chunk.tail_bind_group,
+                        &chunk.last_tail_params,
                         params,
                         rows,
                         main_tokens,
@@ -1071,6 +1098,7 @@ impl LinearGroup {
                     pass,
                     &chunk.params,
                     &chunk.bind_group,
+                    &chunk.last_params,
                     params,
                     rows,
                     0,
@@ -1107,9 +1135,12 @@ impl LinearGroup {
             params.row_offset = 0;
             params.out_stride = rows;
         }
-        self.core
-            .queue
-            .write_buffer(&chunk.params, 0, bytemuck::bytes_of(params));
+        if chunk.last_params.get() != *params {
+            self.core
+                .queue
+                .write_buffer(&chunk.params, 0, bytemuck::bytes_of(params));
+            chunk.last_params.set(*params);
+        }
         if split_k > 1 {
             pass.set_bind_group(
                 0,
@@ -1138,9 +1169,12 @@ impl LinearGroup {
                 pad0: 0,
                 pad1: 0,
             };
-            self.core
-                .queue
-                .write_buffer(&reduce.params, 0, bytemuck::bytes_of(&rparams));
+            if reduce.last_params.get() != Some(rparams) {
+                self.core
+                    .queue
+                    .write_buffer(&reduce.params, 0, bytemuck::bytes_of(&rparams));
+                reduce.last_params.set(Some(rparams));
+            }
             pass.set_pipeline(&self.core.reduce_pipeline);
             pass.set_bind_group(0, &reduce.bind_group, &[]);
             pass.dispatch_workgroups(total_vec4.div_ceil(256), 1, 1);
@@ -1263,7 +1297,25 @@ impl WgpuLinear {
     pub(super) fn record(&self, pass: &mut ComputePass<'_>, tokens: usize) {
         let tokens = tokens as u32;
         for group in &self.groups {
-            group.record(pass, tokens);
+            group.record_with_activation(pass, tokens, true);
         }
+    }
+
+    /// 跳过 activation 量化 dispatch：前序融合算子（silu_mul_q8_* /
+    /// residual_norm_q8_*）已经把打包激活直接写进了本 group 绑定的共享
+    /// activation scratch，linear kernel 直接读。
+    pub(super) fn record_prequantized(&self, pass: &mut ComputePass<'_>, tokens: usize) {
+        let tokens = tokens as u32;
+        assert_eq!(
+            self.groups.len(),
+            1,
+            "prequantized path requires a single linear group"
+        );
+        let group = &self.groups[0];
+        assert!(
+            group.uses_shared_act,
+            "prequantized path requires the group to bind the shared activation scratch"
+        );
+        group.record_with_activation(pass, tokens, false);
     }
 }

@@ -62,16 +62,10 @@ impl OpParams {
 
 pub(super) struct GpuOp {
     pipeline: ComputePipeline,
-    params: Buffer,
     bind_group: BindGroup,
 }
 
 impl GpuOp {
-    pub(super) fn set_params(&self, core: &WgpuCore, params: OpParams) {
-        core.queue
-            .write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-    }
-
     pub(super) fn record_xy(&self, pass: &mut ComputePass<'_>, x: u32, y: u32) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
@@ -122,6 +116,11 @@ pub(super) struct WgpuCore {
     pub(super) rope_table: Buffer,
     pub(super) scratch: Buffer,
     pub(super) scratch_rw: Buffer,
+    /// HY_NO_GEMM=1：prefill 也固定走 decode kernel。WgpuCore::new 里读一次，
+    /// 省掉每次 dispatch 都去查环境变量。
+    pub(super) no_gemm: bool,
+    /// HY_NO_SPLITK=1：关掉 Split-K 分片与归约。
+    pub(super) no_splitk: bool,
     pub(super) adapter_name: String,
 }
 
@@ -155,6 +154,8 @@ impl WgpuCore {
             .context("no matching wgpu adapter")?;
         let info = adapter.get_info();
         let profile = std::env::var_os("HY_PROFILE").is_some();
+        let no_gemm = std::env::var_os("HY_NO_GEMM").is_some();
+        let no_splitk = std::env::var_os("HY_NO_SPLITK").is_some();
         let mut required_features = wgpu::Features::empty();
         if profile {
             required_features |=
@@ -498,6 +499,13 @@ impl WgpuCore {
             "attention",
             "attention_prefill",
             "silu_mul",
+            "rope_kv_write",
+            "silu_mul_q8_0",
+            "silu_mul_q8_k_q4k",
+            "silu_mul_q8_k_nobsum",
+            "residual_norm_q8_0",
+            "residual_norm_q8_k_q4k",
+            "residual_norm_q8_k_nobsum",
         ] {
             let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
                 label: Some("hy-mt3-ops-pipeline"),
@@ -613,6 +621,8 @@ impl WgpuCore {
             rope_table,
             scratch,
             scratch_rw,
+            no_gemm,
+            no_splitk,
             adapter_name: info.name,
         })
     }
@@ -628,9 +638,46 @@ impl WgpuCore {
         output0: &Buffer,
         output1: &Buffer,
     ) -> GpuOp {
+        self.op_with_params(
+            entry,
+            self.create_op_params(params),
+            input0,
+            input1,
+            weight,
+            output0,
+            output1,
+        )
+    }
+
+    /// 创建一份独立的 per-pass OpParams uniform buffer（创建时写入初值）。
+    pub(super) fn create_op_params(&self, params: OpParams) -> Buffer {
+        let buffer = self.device.create_buffer(&BufferDescriptor {
+            label: Some("hy-mt3-op-params"),
+            size: std::mem::size_of::<OpParams>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&buffer, 0, bytemuck::bytes_of(&params));
+        buffer
+    }
+
+    /// 用调用方持有的共享 params buffer 建 GpuOp：同一 per-pass 参数（position
+    /// 等）在所有层里相同，让 32 层共享一份 uniform，forward 时只写一次。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn op_with_params(
+        &self,
+        entry: &'static str,
+        params_buffer: Buffer,
+        input0: &Buffer,
+        input1: &Buffer,
+        weight: &Buffer,
+        output0: &Buffer,
+        output1: &Buffer,
+    ) -> GpuOp {
         self.op_bound(
             entry,
-            params,
+            params_buffer,
             [
                 input0.as_entire_binding(),
                 input1.as_entire_binding(),
@@ -644,17 +691,9 @@ impl WgpuCore {
     pub(super) fn op_bound(
         &self,
         entry: &'static str,
-        params: OpParams,
+        params_buffer: Buffer,
         resources: [BindingResource; 5],
     ) -> GpuOp {
-        let params_buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("hy-mt3-op-params"),
-            size: std::mem::size_of::<OpParams>() as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&params_buffer, 0, bytemuck::bytes_of(&params));
         let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
             label: Some("hy-mt3-op-bind-group"),
             layout: &self.ops_layout,
@@ -691,7 +730,6 @@ impl WgpuCore {
         });
         GpuOp {
             pipeline: self.ops_pipelines.get(entry).expect("ops pipeline").clone(),
-            params: params_buffer,
             bind_group,
         }
     }
