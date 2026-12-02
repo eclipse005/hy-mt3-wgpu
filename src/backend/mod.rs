@@ -1,4 +1,5 @@
 mod cpu;
+mod cpu_simd;
 mod quant;
 mod wgpu;
 mod wgpu_activation;
@@ -58,4 +59,10 @@ pub trait Backend: Send {
     }
 }
 
-pub(crate) use quant::{dequantize_row, dot_activated, quantize_activation};
+pub(crate) use cpu_simd::{
+    add_assign_f32, axpy_f32, dot_activated, dot_activated_2x1, dot_activated_gate_up_silu_all,
+    dot_activated_rows_all, dot_f32_slices, quantize_activation, quantize_q8_0_block_into,
+    quantize_q8_k_block_into, rms_norm_f32, rms_norm_in_place_f32, rope_apply_lut,
+    silu_mul_in_place, transpose_4x_f32_to_blocks,
+};
+pub(crate) use quant::{dequantize_row, Q8_0Block, Q8_KBlock, QuantActivation};

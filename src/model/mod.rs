@@ -3,7 +3,10 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 
-use crate::backend::{dequantize_row, dot_activated, quantize_activation};
+use crate::backend::{
+    dequantize_row, dot_activated, dot_activated_2x1, dot_activated_gate_up_silu_all,
+    dot_activated_rows_all, quantize_activation, silu_mul_in_place, QuantActivation,
+};
 use crate::gguf::{GgufReader, QuantType, TensorInfo, Value};
 
 #[derive(Debug, Clone)]
@@ -219,26 +222,321 @@ impl HunyuanDense {
     }
 
     pub fn linear(&self, tensor: &QuantTensor, input: &[f32], out: &mut [f32]) {
-        debug_assert_eq!(input.len(), tensor.cols());
-        debug_assert_eq!(out.len(), tensor.rows());
         let activation = quantize_activation(input, tensor.quant())
             .expect("supported quantization validated at load");
+        self.linear_prequantized(tensor, input, &activation, out);
+    }
+
+    pub(crate) fn linear_prequantized(
+        &self,
+        tensor: &QuantTensor,
+        input: &[f32],
+        activation: &QuantActivation,
+        out: &mut [f32],
+    ) {
+        debug_assert_eq!(input.len(), tensor.cols());
+        debug_assert_eq!(out.len(), tensor.rows());
+        let rows = tensor.rows();
+        let quant = tensor.quant();
         let threads = rayon::current_num_threads().max(1);
-        let chunk = (tensor.rows() / (threads * 4)).clamp(1, 512);
+        let chunk = ((rows / (threads * 8)).clamp(4, 128) + 1) & !1;
         out.par_chunks_mut(chunk)
             .enumerate()
             .for_each(|(chunk_index, output)| {
                 let row_start = chunk_index * chunk;
-                for (offset, value) in output.iter_mut().enumerate() {
-                    let row = row_start + offset;
-                    *value = dot_activated(
-                        tensor.quant(),
-                        self.tensor_row(tensor, row),
+                let len = output.len();
+                let mut off = 0;
+                while off + 2 <= len {
+                    let r0 = row_start + off;
+                    let vals = dot_activated_2x1(
+                        quant,
+                        self.tensor_row(tensor, r0),
+                        self.tensor_row(tensor, r0 + 1),
                         input,
-                        &activation,
+                        activation,
+                    )
+                    .expect("supported quantization validated at load");
+                    output[off] = vals[0];
+                    output[off + 1] = vals[1];
+                    off += 2;
+                }
+                if off < len {
+                    output[off] = dot_activated(
+                        quant,
+                        self.tensor_row(tensor, row_start + off),
+                        input,
+                        activation,
                     )
                     .expect("supported quantization validated at load");
                 }
+            });
+    }
+
+    /// Batched linear projection writing row-major `[rows][t_count]` into `out_rm`.
+    /// Uses 2D cache-tiled `BM=16 x KB` unpacking so 4 activations stay L1D-hot across 16 rows.
+    pub(crate) fn linear_batch_rm(
+        &self,
+        tensor: &QuantTensor,
+        inputs: &[f32],
+        activations: &[QuantActivation],
+        out_rm: &mut [f32],
+    ) {
+        let t_count = activations.len();
+        let rows = tensor.rows();
+        let cols = tensor.cols();
+        let quant = tensor.quant();
+        let data = self.tensor_data(tensor);
+        let row_stride = tensor.info.byte_len / rows.max(1);
+        debug_assert_eq!(inputs.len(), t_count * cols);
+        debug_assert_eq!(out_rm.len(), rows * t_count);
+        let chunk_rows = l2_chunk_rows(rows, row_stride);
+        out_rm
+            .par_chunks_mut(chunk_rows * t_count)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let row_start = chunk_idx * chunk_rows;
+                let local_rows = out_chunk.len() / t_count;
+                dot_activated_rows_all(
+                    quant,
+                    data,
+                    row_stride,
+                    row_start,
+                    local_rows,
+                    inputs,
+                    cols,
+                    activations,
+                    out_chunk,
+                )
+                .expect("supported quantization validated at load");
+            });
+    }
+
+    /// Single-token fused Q/K/V projection in one Rayon dispatch (dual-row `2x1`).
+    pub(crate) fn linear_qkv_prequantized(
+        &self,
+        layer: &Layer,
+        input: &[f32],
+        act_q: &QuantActivation,
+        act_k: &QuantActivation,
+        act_v: &QuantActivation,
+        out_qkv: &mut [f32],
+    ) {
+        let q_rows = layer.q.rows();
+        let k_rows = layer.k.rows();
+        let qk_rows = q_rows + k_rows;
+        let total_rows = qk_rows + layer.v.rows();
+        debug_assert_eq!(out_qkv.len(), total_rows);
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = ((total_rows / (threads * 8)).clamp(4, 64) + 1) & !1;
+        out_qkv
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(chunk_idx, output)| {
+                let row_start = chunk_idx * chunk;
+                let len = output.len();
+                let mut off = 0;
+                while off < len {
+                    let r0 = row_start + off;
+                    let (t0, base0, act0) = if r0 < q_rows {
+                        (&layer.q, 0, act_q)
+                    } else if r0 < qk_rows {
+                        (&layer.k, q_rows, act_k)
+                    } else {
+                        (&layer.v, qk_rows, act_v)
+                    };
+                    let seg_end = if r0 < q_rows {
+                        q_rows
+                    } else if r0 < qk_rows {
+                        qk_rows
+                    } else {
+                        total_rows
+                    };
+                    if off + 2 <= len && r0 + 1 < seg_end {
+                        let vals = dot_activated_2x1(
+                            t0.quant(),
+                            self.tensor_row(t0, r0 - base0),
+                            self.tensor_row(t0, r0 + 1 - base0),
+                            input,
+                            act0,
+                        )
+                        .expect("supported quantization validated at load");
+                        output[off] = vals[0];
+                        output[off + 1] = vals[1];
+                        off += 2;
+                    } else {
+                        output[off] = dot_activated(
+                            t0.quant(),
+                            self.tensor_row(t0, r0 - base0),
+                            input,
+                            act0,
+                        )
+                        .expect("supported quantization validated at load");
+                        off += 1;
+                    }
+                }
+            });
+    }
+
+    /// Batched fused Q/K/V projection writing row-major `[q+k+v][t_count]` in one Rayon dispatch.
+    pub(crate) fn linear_qkv_batch_rm(
+        &self,
+        layer: &Layer,
+        inputs: &[f32],
+        acts_q: &[QuantActivation],
+        acts_k: &[QuantActivation],
+        acts_v: &[QuantActivation],
+        out_rm: &mut [f32],
+    ) {
+        let t_count = acts_q.len();
+        let cols = layer.q.cols();
+        let q_rows = layer.q.rows();
+        let k_rows = layer.k.rows();
+        let qk_rows = q_rows + k_rows;
+        let total_rows = qk_rows + layer.v.rows();
+        let q_data = self.tensor_data(&layer.q);
+        let k_data = self.tensor_data(&layer.k);
+        let v_data = self.tensor_data(&layer.v);
+        let q_stride = layer.q.info.byte_len / q_rows.max(1);
+        let k_stride = layer.k.info.byte_len / k_rows.max(1);
+        let v_stride = layer.v.info.byte_len / layer.v.rows().max(1);
+        debug_assert_eq!(inputs.len(), t_count * cols);
+        debug_assert_eq!(out_rm.len(), total_rows * t_count);
+        let chunk_rows = l2_chunk_rows(total_rows, q_stride);
+        out_rm
+            .par_chunks_mut(chunk_rows * t_count)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let row_start = chunk_idx * chunk_rows;
+                let local_rows = out_chunk.len() / t_count;
+                let mut off = 0;
+                while off < local_rows {
+                    let r0 = row_start + off;
+                    let (quant, data, stride, base, acts, seg_end) = if r0 < q_rows {
+                        (layer.q.quant(), q_data, q_stride, 0, acts_q, q_rows)
+                    } else if r0 < qk_rows {
+                        (layer.k.quant(), k_data, k_stride, q_rows, acts_k, qk_rows)
+                    } else {
+                        (layer.v.quant(), v_data, v_stride, qk_rows, acts_v, total_rows)
+                    };
+                    let seg_count = (local_rows - off).min(seg_end - r0);
+                    dot_activated_rows_all(
+                        quant,
+                        data,
+                        stride,
+                        r0 - base,
+                        seg_count,
+                        inputs,
+                        cols,
+                        acts,
+                        &mut out_chunk[off * t_count..(off + seg_count) * t_count],
+                    )
+                    .expect("supported quantization validated at load");
+                    off += seg_count;
+                }
+            });
+    }
+
+    /// Single-token fused `silu(gate(x)) * up(x)` in one Rayon dispatch (dual-row `2x1`).
+    pub(crate) fn ffn_gate_up_silu_prequantized(
+        &self,
+        layer: &Layer,
+        input: &[f32],
+        act_gate: &QuantActivation,
+        act_up: &QuantActivation,
+        out_act: &mut [f32],
+    ) {
+        let rows = layer.gate.rows();
+        debug_assert_eq!(out_act.len(), rows);
+        let gq = layer.gate.quant();
+        let uq = layer.up.quant();
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = ((rows / (threads * 8)).clamp(8, 64) + 7) & !7;
+        out_act
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .for_each(|(chunk_idx, output)| {
+                let row_start = chunk_idx * chunk;
+                let len = output.len();
+                let mut up_buf = [0.0f32; 64];
+                let mut off = 0;
+                while off + 2 <= len {
+                    let r0 = row_start + off;
+                    let g = dot_activated_2x1(
+                        gq,
+                        self.tensor_row(&layer.gate, r0),
+                        self.tensor_row(&layer.gate, r0 + 1),
+                        input,
+                        act_gate,
+                    )
+                    .expect("supported quantization validated at load");
+                    let u = dot_activated_2x1(
+                        uq,
+                        self.tensor_row(&layer.up, r0),
+                        self.tensor_row(&layer.up, r0 + 1),
+                        input,
+                        act_up,
+                    )
+                    .expect("supported quantization validated at load");
+                    output[off] = g[0];
+                    output[off + 1] = g[1];
+                    up_buf[off] = u[0];
+                    up_buf[off + 1] = u[1];
+                    off += 2;
+                }
+                if off < len {
+                    let row = row_start + off;
+                    output[off] = dot_activated(gq, self.tensor_row(&layer.gate, row), input, act_gate)
+                        .expect("supported quantization validated at load");
+                    up_buf[off] = dot_activated(uq, self.tensor_row(&layer.up, row), input, act_up)
+                        .expect("supported quantization validated at load");
+                }
+                silu_mul_in_place(output, &up_buf[..len]);
+            });
+    }
+
+    /// Batched fused `silu(gate(x)) * up(x)` writing row-major `[ffn][t_count]`.
+    pub(crate) fn ffn_gate_up_silu_batch_rm(
+        &self,
+        layer: &Layer,
+        inputs: &[f32],
+        acts_gate: &[QuantActivation],
+        acts_up: &[QuantActivation],
+        out_rm: &mut [f32],
+    ) {
+        let t_count = acts_gate.len();
+        let rows = layer.gate.rows();
+        let cols = layer.gate.cols();
+        let gq = layer.gate.quant();
+        let uq = layer.up.quant();
+        let g_data = self.tensor_data(&layer.gate);
+        let u_data = self.tensor_data(&layer.up);
+        let g_stride = layer.gate.info.byte_len / rows.max(1);
+        let u_stride = layer.up.info.byte_len / rows.max(1);
+        debug_assert_eq!(inputs.len(), t_count * cols);
+        debug_assert_eq!(out_rm.len(), rows * t_count);
+        let chunk_rows = l2_chunk_rows(rows, g_stride);
+        out_rm
+            .par_chunks_mut(chunk_rows * t_count)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let row_start = chunk_idx * chunk_rows;
+                let local_rows = out_chunk.len() / t_count;
+                dot_activated_gate_up_silu_all(
+                    gq,
+                    g_data,
+                    g_stride,
+                    uq,
+                    u_data,
+                    u_stride,
+                    row_start,
+                    local_rows,
+                    inputs,
+                    cols,
+                    acts_gate,
+                    acts_up,
+                    out_chunk,
+                )
+                .expect("supported quantization validated at load");
             });
     }
 
@@ -248,6 +546,20 @@ impl HunyuanDense {
         } else {
             self.linear(&self.token_embd, hidden, logits);
         }
+    }
+}
+
+/// Chooses a multiple-of-16 (or even) row chunk size aligned with `UNPACK_BM=16`
+/// so dynamic work-stealing stays balanced across heterogeneous P/E cores.
+fn l2_chunk_rows(rows: usize, _row_bytes: usize) -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    let target = rows / (threads * 8);
+    if target >= 32 {
+        32
+    } else if target >= 16 {
+        16
+    } else {
+        (target.max(4) + 1) & !1
     }
 }
 

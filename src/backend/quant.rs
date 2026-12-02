@@ -1,6 +1,9 @@
 use anyhow::{bail, Result};
 use half::f16;
 
+#[allow(unused_imports)]
+pub(crate) use crate::backend::dot_activated;
+
 use crate::gguf::{QuantType, IQ2S_GRID, IQ3S_GRID};
 
 #[inline]
@@ -179,18 +182,83 @@ pub(crate) enum QuantActivation {
 }
 
 #[allow(non_camel_case_types)]
+#[repr(C, align(32))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Q8_0Block {
-    pub(crate) d: f32,
     pub(crate) qs: [i8; 32],
+    pub(crate) d: f32,
+}
+
+impl Q8_0Block {
+    pub(crate) const ZERO: Self = Self {
+        qs: [0; 32],
+        d: 0.0,
+    };
 }
 
 #[allow(non_camel_case_types)]
+#[repr(C, align(32))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Q8_KBlock {
-    pub(crate) d: f32,
     pub(crate) qs: [i8; 256],
     pub(crate) bsums: [i32; 16],
+    pub(crate) d: f32,
+}
+
+impl Q8_KBlock {
+    pub(crate) const ZERO: Self = Self {
+        qs: [0; 256],
+        bsums: [0; 16],
+        d: 0.0,
+    };
+}
+
+pub(crate) fn quantize_q8_0_block_scalar(values: &[f32; 32]) -> Q8_0Block {
+    let amax = values
+        .iter()
+        .fold(0.0f32, |max, value| max.max(value.abs()));
+    let d = amax / 127.0;
+    let id = if d == 0.0 { 0.0 } else { 1.0 / d };
+    let mut qs = [0i8; 32];
+    for (q, value) in qs.iter_mut().zip(values) {
+        *q = (value * id).round().clamp(-127.0, 127.0) as i8;
+    }
+    Q8_0Block {
+        d: f16::from_f32(d).to_f32(),
+        qs,
+    }
+}
+
+pub(crate) fn quantize_q8_k_block_scalar(values: &[f32; 256]) -> Q8_KBlock {
+    let mut amax = 0.0f32;
+    let mut max = 0.0f32;
+    for value in values {
+        let ax = value.abs();
+        if ax > amax {
+            amax = ax;
+            max = *value;
+        }
+    }
+    if amax == 0.0 {
+        return Q8_KBlock::ZERO;
+    }
+    let iscale = -127.0 / max;
+    let mut qs = [0i8; 256];
+    for (q, value) in qs.iter_mut().zip(values) {
+        *q = nearest_int(iscale * value).clamp(-127, 127) as i8;
+    }
+    let mut bsums = [0i32; 16];
+    for (index, sum) in bsums.iter_mut().enumerate() {
+        *sum = qs[index * 16..(index + 1) * 16]
+            .iter()
+            .map(|value| *value as i32)
+            .sum();
+    }
+    Q8_KBlock {
+        d: 1.0 / iscale,
+        qs,
+        bsums,
+    }
 }
 
 pub(crate) fn quantize_activation(input: &[f32], weight: QuantType) -> Result<QuantActivation> {
@@ -202,19 +270,7 @@ pub(crate) fn quantize_activation(input: &[f32], weight: QuantType) -> Result<Qu
             }
             let mut blocks = Vec::with_capacity(input.len() / 32);
             for values in input.as_chunks::<32>().0 {
-                let amax = values
-                    .iter()
-                    .fold(0.0f32, |max, value| max.max(value.abs()));
-                let d = amax / 127.0;
-                let id = if d == 0.0 { 0.0 } else { 1.0 / d };
-                let mut qs = [0i8; 32];
-                for (q, value) in qs.iter_mut().zip(values) {
-                    *q = (value * id).round() as i8;
-                }
-                blocks.push(Q8_0Block {
-                    d: f16::from_f32(d).to_f32(),
-                    qs,
-                });
+                blocks.push(quantize_q8_0_block_scalar(values));
             }
             Ok(QuantActivation::Q8_0(blocks))
         }
@@ -224,40 +280,7 @@ pub(crate) fn quantize_activation(input: &[f32], weight: QuantType) -> Result<Qu
             }
             let mut blocks = Vec::with_capacity(input.len() / 256);
             for values in input.as_chunks::<256>().0 {
-                let mut amax = 0.0f32;
-                let mut max = 0.0f32;
-                for value in values {
-                    let ax = value.abs();
-                    if ax > amax {
-                        amax = ax;
-                        max = *value;
-                    }
-                }
-                if amax == 0.0 {
-                    blocks.push(Q8_KBlock {
-                        d: 0.0,
-                        qs: [0; 256],
-                        bsums: [0; 16],
-                    });
-                    continue;
-                }
-                let iscale = -127.0 / max;
-                let mut qs = [0i8; 256];
-                for (q, value) in qs.iter_mut().zip(values) {
-                    *q = nearest_int(iscale * value).min(127) as i8;
-                }
-                let mut bsums = [0i32; 16];
-                for (index, sum) in bsums.iter_mut().enumerate() {
-                    *sum = qs[index * 16..(index + 1) * 16]
-                        .iter()
-                        .map(|value| *value as i32)
-                        .sum();
-                }
-                blocks.push(Q8_KBlock {
-                    d: 1.0 / iscale,
-                    qs,
-                    bsums,
-                });
+                blocks.push(quantize_q8_k_block_scalar(values));
             }
             Ok(QuantActivation::Q8_K(blocks))
         }
@@ -266,25 +289,12 @@ pub(crate) fn quantize_activation(input: &[f32], weight: QuantType) -> Result<Qu
 }
 
 #[inline]
-fn nearest_int(value: f32) -> i32 {
+pub(crate) fn nearest_int(value: f32) -> i32 {
     let bits = (value + 12582912.0).to_bits();
     ((bits & 0x007fffff) as i32) - 0x00400000
 }
 
-pub(crate) fn dot_activated(
-    quant: QuantType,
-    bytes: &[u8],
-    input: &[f32],
-    activation: &QuantActivation,
-) -> Result<f32> {
-    match activation {
-        QuantActivation::F32 => dot_row(quant, bytes, input),
-        QuantActivation::Q8_0(blocks) => dot_q8_0(quant, bytes, blocks),
-        QuantActivation::Q8_K(blocks) => dot_q8_k(quant, bytes, blocks),
-    }
-}
-
-fn dot_q8_0(quant: QuantType, bytes: &[u8], blocks: &[Q8_0Block]) -> Result<f32> {
+pub(crate) fn dot_q8_0_scalar(quant: QuantType, bytes: &[u8], blocks: &[Q8_0Block]) -> Result<f32> {
     if quant != QuantType::Q8_0 || bytes.len() != blocks.len() * 34 {
         bail!("invalid Q8_0 activated dot");
     }
@@ -301,20 +311,7 @@ fn dot_q8_0(quant: QuantType, bytes: &[u8], blocks: &[Q8_0Block]) -> Result<f32>
     Ok(sum)
 }
 
-fn dot_q8_k(quant: QuantType, bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
-    if bytes.len() != blocks.len() * quant.block_bytes() {
-        bail!("invalid {quant} activated dot size");
-    }
-    match quant {
-        QuantType::Q4_K => dot_q4_k(bytes, blocks),
-        QuantType::Q6_K => dot_q6_k(bytes, blocks),
-        QuantType::IQ2_S => dot_iq2_s(bytes, blocks),
-        QuantType::IQ3_S => dot_iq3_s(bytes, blocks),
-        other => bail!("no Q8_K dot kernel for {other}"),
-    }
-}
-
-fn dot_q4_k(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
+pub(crate) fn dot_q4_k_scalar(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
     let mut sums = [0.0f32; 8];
     let mut sumf = 0.0f32;
     for (index, block) in blocks.iter().enumerate() {
@@ -353,7 +350,7 @@ fn dot_q4_k(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
     Ok(sumf)
 }
 
-fn dot_q6_k(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
+pub(crate) fn dot_q6_k_scalar(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
     let mut sums = [0.0f32; 8];
     let mut sumf = 0.0f32;
     for (index, block) in blocks.iter().enumerate() {
@@ -390,7 +387,7 @@ fn dot_q6_k(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
     Ok(sumf)
 }
 
-fn dot_iq2_s(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
+pub(crate) fn dot_iq2_s_scalar(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
     let mut sumf = 0.0f32;
     for (index, block) in blocks.iter().enumerate() {
         let weight = &bytes[index * 82..(index + 1) * 82];
@@ -424,7 +421,7 @@ fn dot_iq2_s(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
     Ok(sumf * 0.125)
 }
 
-fn dot_iq3_s(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
+pub(crate) fn dot_iq3_s_scalar(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
     let mut sumf = 0.0f32;
     for (index, block) in blocks.iter().enumerate() {
         let weight = &bytes[index * 110..(index + 1) * 110];
@@ -467,35 +464,10 @@ fn dot_iq3_s(bytes: &[u8], blocks: &[Q8_KBlock]) -> Result<f32> {
     Ok(sumf)
 }
 
-pub(crate) fn dot_row(quant: QuantType, bytes: &[u8], x: &[f32]) -> Result<f32> {
-    if !x.len().is_multiple_of(quant.block_len())
-        || bytes.len() != x.len() / quant.block_len() * quant.block_bytes()
-    {
-        bail!(
-            "invalid {quant} dot size: {} bytes for {} values",
-            bytes.len(),
-            x.len()
-        );
-    }
-    let mut block = [0.0f32; 256];
-    let mut sum = 0.0f32;
-    for (index, values) in x.chunks_exact(quant.block_len()).enumerate() {
-        let start = index * quant.block_bytes();
-        dequantize_block(
-            quant,
-            &bytes[start..start + quant.block_bytes()],
-            &mut block[..quant.block_len()],
-        )?;
-        for j in 0..quant.block_len() {
-            sum += block[j] * values[j];
-        }
-    }
-    Ok(sum)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::dot_activated;
     use crate::gguf::GgufReader;
 
     #[test]
