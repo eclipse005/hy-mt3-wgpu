@@ -20,7 +20,7 @@ The goal is simple: run Hy-MT3 **locally and natively** without Python, CUDA, or
 * 🖥️ Windows / macOS / Linux
 * ⚡ Optimized CPU backend & automatic fallback (AVX2+FMA+F16C / AVX-VNNI / scalar)
 * 📦 Offline local GGUF inference
-* 🌐 Hy-MT3 1.8B / 7B (`hunyuan-dense`, 102 languages)
+* 🌐 Supported models (4 official GGUF checkpoints): `Hy-MT3-1.8B-Q8_0`, `Hy-MT3-1.8B-Q4_K_M`, `Hy-MT3-7B-Q4_K_M`, `Hy-MT3-7B-IQ2`
 * 🔢 Native quantized kernels (`Q8_0`, `Q4_K`, `Q6_K`, `IQ2_S`, `IQ3_S`)
 * 🎯 Official chat template & sampling alignment
 * 🧩 CLI + Rust library
@@ -42,13 +42,18 @@ cd hy-mt3-wgpu
 cargo build --release --bins   # target/release/hy-mt3-wgpu, hy-mt3-bench, gguf-inspect
 ```
 
-### Model download
+### Supported models & download
 
-Weights are **not** included in this repository. Download the official GGUF checkpoints from Hugging Face or ModelScope (rights remain with Tencent) and pass the `.gguf` file directly to `--model`:
+Weights are **not** included in this repository. **Only the 4 official dense GGUF checkpoints below are supported** (102 languages); other checkpoints such as `Hy-MT3-30B-A3B` (MoE), safetensors/FP8 weights, or other quantization variants are not supported.
 
-- [tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (`Q8_0`, `Q4_K_M`, etc.)
-- [tencent/Hy-MT3-7B-GGUF](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) (`Q4_K_M`, `IQ2`, etc.)
-- [Tencent-Hunyuan/Hy-MT3](https://modelscope.cn/collections/Tencent-Hunyuan/Hy-MT3) (ModelScope collection)
+Download the `.gguf` files from Hugging Face or [ModelScope](https://modelscope.cn/collections/Tencent-Hunyuan/Hy-MT3) (rights remain with Tencent) and pass the file directly to `--model`:
+
+| File | Size | Quantization | Source |
+|------|-----:|--------------|--------|
+| `Hy-MT3-1.8B-Q8_0.gguf` | 1.91 GB | `Q8_0` | [tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) |
+| `Hy-MT3-1.8B-Q4_K_M.gguf` | 1.35 GB | `Q8_0` / `Q4_K` / `Q6_K` | [tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) |
+| `Hy-MT3-7B-Q4_K_M.gguf` | 5.15 GB | `Q8_0` / `Q4_K` / `Q6_K` | [tencent/Hy-MT3-7B-GGUF](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) |
+| `Hy-MT3-7B-IQ2.gguf` | 3.87 GB | `IQ2_S` / `IQ3_S` / `Q4_K` / `Q6_K` / `Q8_0` | [tencent/Hy-MT3-7B-GGUF](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) |
 
 Quantized weights are loaded directly from GGUF without expanding the model to F32/F16.
 

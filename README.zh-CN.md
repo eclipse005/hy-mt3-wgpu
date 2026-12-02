@@ -20,7 +20,7 @@
 * 🖥️ Windows / macOS / Linux
 * ⚡ 高性能 CPU 后端与自动回退（AVX2+FMA+F16C / AVX-VNNI / 标量回退）
 * 📦 离线本地 GGUF 推理
-* 🌐 支持 Hy-MT3 1.8B / 7B（`hunyuan-dense`，102 种语言）
+* 🌐 仅支持 4 个官方 GGUF 权重：`Hy-MT3-1.8B-Q8_0`、`Hy-MT3-1.8B-Q4_K_M`、`Hy-MT3-7B-Q4_K_M`、`Hy-MT3-7B-IQ2`
 * 🔢 原生量化算子（`Q8_0`、`Q4_K`、`Q6_K`、`IQ2_S`、`IQ3_S`）
 * 🎯 对齐官方对话模板与推荐采样参数
 * 🧩 CLI + Rust 库
@@ -42,13 +42,18 @@ cd hy-mt3-wgpu
 cargo build --release --bins   # target/release/hy-mt3-wgpu、hy-mt3-bench、gguf-inspect
 ```
 
-### 模型下载
+### 支持的模型与下载
 
-权重**不在**本仓库内。请从 Hugging Face 或 ModelScope 下载官方发布的 GGUF 权重（版权归腾讯原作者），将 `.gguf` 文件路径直接传给 `--model`：
+权重**不在**本仓库内。**本项目仅支持以下 4 个官方稠密模型 GGUF 权重**（102 种语言）；不支持 `Hy-MT3-30B-A3B`（MoE）、safetensors / FP8 权重或其他量化格式。
 
-- [tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF)（如 `Q8_0`、`Q4_K_M`）
-- [tencent/Hy-MT3-7B-GGUF](https://huggingface.co/tencent/Hy-MT3-7B-GGUF)（如 `Q4_K_M`、`IQ2`）
-- [Tencent-Hunyuan/Hy-MT3](https://modelscope.cn/collections/Tencent-Hunyuan/Hy-MT3)（ModelScope 合集）
+请从 Hugging Face 或 [ModelScope](https://modelscope.cn/collections/Tencent-Hunyuan/Hy-MT3) 下载对应 `.gguf` 文件（版权归腾讯原作者），直接作为 `--model` 参数传入：
+
+| 文件名 | 大小 | 量化构成 | 下载源 |
+|--------|-----:|----------|--------|
+| `Hy-MT3-1.8B-Q8_0.gguf` | 1.91 GB | `Q8_0` | [tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) |
+| `Hy-MT3-1.8B-Q4_K_M.gguf` | 1.35 GB | `Q8_0` / `Q4_K` / `Q6_K` | [tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) |
+| `Hy-MT3-7B-Q4_K_M.gguf` | 5.15 GB | `Q8_0` / `Q4_K` / `Q6_K` | [tencent/Hy-MT3-7B-GGUF](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) |
+| `Hy-MT3-7B-IQ2.gguf` | 3.87 GB | `IQ2_S` / `IQ3_S` / `Q4_K` / `Q6_K` / `Q8_0` | [tencent/Hy-MT3-7B-GGUF](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) |
 
 量化权重直接从 GGUF 原生加载推理，不会将整模型展开为 F32/F16。
 
