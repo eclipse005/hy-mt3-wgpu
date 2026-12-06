@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{
-    Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
+    Adapter, Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer,
     BufferDescriptor, BufferUsages, ComputePass, ComputePipeline, ComputePipelineDescriptor,
     Device, DeviceDescriptor, Instance, InstanceDescriptor, PipelineLayoutDescriptor, Queue,
@@ -128,6 +128,153 @@ pub(super) struct WgpuCore {
     pub(super) adapter_name: String,
 }
 
+/// 本平台的原生 compute 后端，优先级从高到低。
+///
+/// 刻意不含 `Gl`：Windows 上 GL 后端是 WGL，光是建 `Instance` 就会起一个隐藏
+/// 窗口线程，并把 `opengl32.dll` 连同厂商的 **OpenGL** ICD（例如 Intel 的
+/// `igxelpgicd64.dll`）载进进程——即使后续什么都不驱动它。`Device`/`Queue`
+/// 持有 `wgpu_core::Global`，一个没用上的 GL 实例会跟着进程活到底，最后在
+/// `LdrShutdownProcess` 里卸载自家的 ICD 时崩溃。GL 只在 fallback 层出现。
+fn primary_backends() -> &'static [wgpu::Backend] {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        // 这两个系统上 Metal 就是系统的 compute API；Vulkan 需要兼容层。
+        &[wgpu::Backend::Metal, wgpu::Backend::Vulkan]
+    } else {
+        &[wgpu::Backend::Vulkan, wgpu::Backend::Metal]
+    }
+}
+
+/// 最后一层兜底后端：原生层没有硬件 GPU 时才会探测。
+fn fallback_backends() -> &'static [wgpu::Backend] {
+    &[wgpu::Backend::Gl]
+}
+
+/// 一层探测：按顺序尝试的后端，每个后端各自一个单后端 `wgpu::Instance`。
+#[derive(Debug, PartialEq, Eq)]
+struct BackendTier {
+    backends: &'static [wgpu::Backend],
+}
+
+/// 探测计划：原生后端层在前，fallback 层在后。纯函数，没有 GPU 也能测。
+fn backend_plan() -> Vec<BackendTier> {
+    vec![
+        BackendTier {
+            backends: primary_backends(),
+        },
+        BackendTier {
+            backends: fallback_backends(),
+        },
+    ]
+}
+
+/// Discrete 优先，其次集成、虚拟，最后 CPU：解码是延迟敏感的，最快的设备
+/// 比最先枚举到的那个更值。
+fn device_type_rank(device_type: wgpu::DeviceType) -> u8 {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Cpu => 3,
+        _ => 4,
+    }
+}
+
+/// 是否为真实 GPU 硬件（软件光栅化器的 `Cpu` 不算）。
+fn is_real_gpu(device_type: wgpu::DeviceType) -> bool {
+    matches!(
+        device_type,
+        wgpu::DeviceType::DiscreteGpu
+            | wgpu::DeviceType::IntegratedGpu
+            | wgpu::DeviceType::VirtualGpu
+    )
+}
+
+/// 在只初始化 `backend` 这一个后端的 `Instance` 里枚举它的 adapter。
+///
+/// Instance 和 adapters 一起返回：`Adapter` 必须比枚举它的驱动上下文活得短，
+/// 把 Instance 交出去（而不是塞进某个长寿命结构）才能让落选的后端在下一个后端
+/// 初始化之前就被析构。
+fn probe_backend(backend: wgpu::Backend) -> (Instance, Vec<Adapter>) {
+    let mut descriptor = InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = Backends::from(backend);
+    let backends = descriptor.backends;
+    let instance = Instance::new(descriptor);
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    (instance, adapters)
+}
+
+/// 过滤 + 排序一个后端的 adapter 列表：`query` 是名字子串，结果按
+/// [`device_type_rank`] 最好的在前。
+fn ranked_adapters(adapters: Vec<Adapter>, query: Option<&str>) -> Vec<Adapter> {
+    let mut adapters: Vec<_> = adapters
+        .into_iter()
+        .filter(|adapter| match query {
+            None => true,
+            Some(query) => adapter.get_info().name.to_lowercase().contains(query),
+        })
+        .collect();
+    adapters.sort_by_key(|adapter| device_type_rank(adapter.get_info().device_type));
+    adapters
+}
+
+/// 按 [`backend_plan`] 逐层探测，返回选中的 adapter 连同枚举出它的那个单后端
+/// `Instance`。
+///
+/// 一层只要给出硬件 GPU 就立刻返回，所以原生层有 GPU 的机器永远不会初始化
+/// fallback 层——也就永远不会载入 GL/WGL 的 OpenGL ICD。原生层只有软件 adapter
+/// 时，按后端优先级留下第一个这样的后端里排名最好的那个，再去 fallback 层碰一次
+/// 运气；那边只有硬件 GPU 才值得换掉它，软件 adapter 一律不算数——那种机器应该
+/// 走 CPU 后端，而不是留一个用不上的 GL 实例压在进程里。
+fn select_adapter(adapter_name: Option<&str>) -> Option<(Instance, Adapter)> {
+    let query = adapter_name.map(str::to_lowercase);
+    let mut software: Option<(Instance, Adapter)> = None;
+    for (tier_index, tier) in backend_plan().into_iter().enumerate() {
+        for backend in tier.backends {
+            let (instance, adapters) = probe_backend(*backend);
+            let Some(adapter) = ranked_adapters(adapters, query.as_deref())
+                .into_iter()
+                .next()
+            else {
+                // 空手而归：在下一个后端建 Instance 之前就把它（以及它初始化过
+                // 的驱动状态）丢掉。
+                drop(instance);
+                continue;
+            };
+            if is_real_gpu(adapter.get_info().device_type) {
+                return Some((instance, adapter));
+            }
+            // 软件 adapter：留作最后的兜底，但要继续往后找真 GPU。
+            if tier_index == 0 && software.is_none() {
+                software = Some((instance, adapter));
+            }
+        }
+    }
+    software
+}
+
+/// 计划的可读形式，例如 `Vulkan/Metal, then Gl`。
+fn plan_label(plan: &[BackendTier]) -> String {
+    plan.iter()
+        .map(|tier| {
+            tier.backends
+                .iter()
+                .map(|backend| format!("{backend:?}"))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect::<Vec<_>>()
+        .join(", then ")
+}
+
+/// 计划里的每个后端都没给出可用 adapter。
+fn no_adapter(adapter_name: Option<&str>) -> anyhow::Error {
+    let plan = plan_label(&backend_plan());
+    match adapter_name {
+        Some(name) => anyhow::anyhow!("no wgpu adapter matching {name:?} (probed {plan})"),
+        None => anyhow::anyhow!("no wgpu hardware adapter found (probed {plan})"),
+    }
+}
+
 impl WgpuCore {
     pub(super) fn new(
         adapter_name: Option<&str>,
@@ -137,25 +284,11 @@ impl WgpuCore {
         rope_theta: f32,
         chunk: usize,
     ) -> Result<Self> {
-        let mut descriptor = InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = Backends::all();
-        let instance = Instance::new(descriptor);
-        let mut adapters = pollster::block_on(instance.enumerate_adapters(Backends::all()));
-        if let Some(name) = adapter_name {
-            let name = name.to_lowercase();
-            adapters.retain(|adapter| adapter.get_info().name.to_lowercase().contains(&name));
-        }
-        adapters.sort_by_key(|adapter| match adapter.get_info().device_type {
-            wgpu::DeviceType::DiscreteGpu => 0,
-            wgpu::DeviceType::IntegratedGpu => 1,
-            wgpu::DeviceType::VirtualGpu => 2,
-            wgpu::DeviceType::Cpu => 3,
-            _ => 4,
-        });
-        let adapter = adapters
-            .into_iter()
-            .next()
-            .context("no matching wgpu adapter")?;
+        // 一个后端一个 Instance，只保留胜出者的：`_probe` 是枚举出 adapter 的
+        // 那个单后端 Instance，`Device` 共享它的 `wgpu_core::Global`，所以它跟着
+        // device 活着，不会多留一个未使用的后端。
+        let (_probe, adapter) =
+            select_adapter(adapter_name).ok_or_else(|| no_adapter(adapter_name))?;
         let info = adapter.get_info();
         let profile = std::env::var_os("HY_PROFILE").is_some();
         let no_gemm = std::env::var_os("HY_NO_GEMM").is_some();
@@ -900,4 +1033,82 @@ pub(super) fn storage_buffer(
         usage: BufferUsages::STORAGE | extra | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
+}
+
+/// 后端探测计划是纯策略：哪个后端会拿到 `wgpu::Instance`，决定了厂商的
+/// OpenGL ICD 会不会被载入并压在进程里。下面这些测试不碰 GPU。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_tier_is_os_ordered_and_excludes_gl() {
+        let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+        let expected: &[wgpu::Backend] = if apple {
+            &[wgpu::Backend::Metal, wgpu::Backend::Vulkan]
+        } else {
+            &[wgpu::Backend::Vulkan, wgpu::Backend::Metal]
+        };
+        assert_eq!(primary_backends(), expected);
+        assert!(
+            !primary_backends().contains(&wgpu::Backend::Gl),
+            "GL must never share the tier probed first"
+        );
+    }
+
+    #[test]
+    fn gl_is_the_last_resort_tier() {
+        assert_eq!(fallback_backends().len(), 1);
+        assert_eq!(fallback_backends()[0], wgpu::Backend::Gl);
+    }
+
+    #[test]
+    fn plan_puts_the_native_tier_before_gl() {
+        let plan = backend_plan();
+        assert_eq!(plan.len(), 2, "native tier + fallback tier: {plan:?}");
+        assert_eq!(plan[0].backends, primary_backends());
+        assert_eq!(plan[1].backends, fallback_backends());
+    }
+
+    #[test]
+    fn no_backend_is_probed_twice() {
+        let mut seen: Vec<wgpu::Backend> = Vec::new();
+        for tier in backend_plan() {
+            assert!(!tier.backends.is_empty(), "an empty tier probes nothing");
+            for backend in tier.backends {
+                assert!(!seen.contains(backend), "{backend:?} probed twice");
+                seen.push(*backend);
+            }
+        }
+        // dx12 的 feature 在 Cargo.toml 里是刻意关掉的：计划里不能出现它。
+        assert!(!seen.contains(&wgpu::Backend::Dx12));
+    }
+
+    #[test]
+    fn device_type_order_prefers_discrete() {
+        use wgpu::DeviceType;
+        assert_eq!(device_type_rank(DeviceType::DiscreteGpu), 0);
+        assert_eq!(device_type_rank(DeviceType::IntegratedGpu), 1);
+        assert_eq!(device_type_rank(DeviceType::VirtualGpu), 2);
+        assert_eq!(device_type_rank(DeviceType::Cpu), 3);
+        assert!(
+            device_type_rank(DeviceType::Cpu) < device_type_rank(DeviceType::Other),
+            "unknown kinds rank below software rasterizers"
+        );
+    }
+
+    #[test]
+    fn only_hardware_devices_count_as_a_real_gpu() {
+        use wgpu::DeviceType;
+        for kind in [
+            DeviceType::DiscreteGpu,
+            DeviceType::IntegratedGpu,
+            DeviceType::VirtualGpu,
+        ] {
+            assert!(is_real_gpu(kind), "{kind:?}");
+        }
+        for kind in [DeviceType::Cpu, DeviceType::Other] {
+            assert!(!is_real_gpu(kind), "{kind:?}");
+        }
+    }
 }
