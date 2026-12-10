@@ -109,7 +109,12 @@ neutral). The two remaining ideas are not free:
 * **Prefill microkernel.** BM/BT/thread-map changes keep each output's K order
   (those are bit-identical in principle), but every measured variant -- shared
   stride, split-K, subgroup reduction, staging tile -- is neutral, so the 3-4%
-  of peak is the dequant+dot inner loop itself, not the geometry.
+  of peak is the dequant+dot inner loop itself, not the geometry. The larger
+  map was built too: a 256-thread / BM=128 Q4_K prefill GEMM (eight warps
+  one-to-one on eight rg16 loads, separate weight/activation shared strides,
+  same per-output K-block and sub-block scale order) measured **35.66-35.68
+  prefill / 20.63-20.66 decode** against 35.7/20.5, with a byte-identical
+  translation. The extra row parallelism buys nothing.
 
 So the fast path already exists (`HY_NO_GEMM=1`); using it is an
 output-alignment decision, not a kernel tweak.
