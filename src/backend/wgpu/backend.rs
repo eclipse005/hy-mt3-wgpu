@@ -242,6 +242,16 @@ impl WgpuBackend {
                     && fast_quant(layer.down.quant())
             });
         let step = if all_fast { chunk } else { chunk.min(16) };
+        // `HY_DEBUG_PATHS=1` prints the prefill chunking this adapter got and
+        // which dp4a pipelines were built — the numbers behind
+        // `docs/macos-apple-silicon.md`.
+        if std::env::var_os("HY_DEBUG_PATHS").is_some() {
+            eprintln!(
+                "hy: chunk={chunk} step={step} all_fast={all_fast} \
+                 q4k_dp4a={} q6k_dp4a={}",
+                core.q4k_dp4a, core.q6k_dp4a
+            );
+        }
         let hidden_stride = cfg.hidden_size * chunk;
         let hidden = [
             storage_buffer(
