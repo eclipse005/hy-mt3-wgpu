@@ -99,16 +99,16 @@ hy-mt3-wgpu \
 | `--ignore-eos` | 忽略 EOS，固定生成至 `--max-tokens` |
 | `--print-tokens` | 额外打印生成的 token ID |
 
-### 吞吐基准与模型查看
+### 附带工具
 
 仓库附带两个实用 CLI 工具：
 
 ```bash
-# 测量 prefill 与 decode 吞吐（同口径精确 token）
+# 测量吞吐
 hy-mt3-bench -m ./Hy-MT3-1.8B-Q8_0.gguf --backend wgpu \
   --prompt-tokens 128 --max-tokens 64 --ignore-eos --warmup 1 --runs 5 --no-fallback
 
-# 查看 GGUF 元数据与各张量量化构成
+# 查看一个 GGUF 文件
 gguf-inspect ./Hy-MT3-7B-IQ2.gguf
 ```
 

@@ -99,16 +99,16 @@ hy-mt3-wgpu \
 | `--ignore-eos` | Continue generating past EOS up to `--max-tokens` |
 | `--print-tokens` | Also print generated token IDs |
 
-### Benchmarks & Inspection
+### Companion tools
 
 Two companion CLI tools are included:
 
 ```bash
-# Measure prompt (prefill) and token-generation (decode) throughput
+# Measure throughput
 hy-mt3-bench -m ./Hy-MT3-1.8B-Q8_0.gguf --backend wgpu \
   --prompt-tokens 128 --max-tokens 64 --ignore-eos --warmup 1 --runs 5 --no-fallback
 
-# Inspect GGUF metadata and per-tensor quantization breakdown
+# Inspect a GGUF file
 gguf-inspect ./Hy-MT3-7B-IQ2.gguf
 ```
 
