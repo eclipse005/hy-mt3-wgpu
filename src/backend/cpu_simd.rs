@@ -1202,6 +1202,104 @@ unsafe fn dot_q4_k_n_simd<const N: usize>(bytes: &[u8], blocks: [&[Q8_KBlock]; N
 /// Zero-spill dual-row Q4_K kernel (`2 rows × N tokens`, N = 1 or 4).
 /// Each activation vector is loaded once into a YMM register and multiplied
 /// against both weight rows, halving L1D load pressure.
+/// NEON Q4_K dot that mirrors `dot_q4_k_scalar`'s association exactly.
+///
+/// The scalar accumulates each block's 256 products into **eight residue
+/// classes** (`position % 8`, with the 6-bit sub-block scale applied inside the
+/// integer sum), then does `sums[lane] += d * aux[lane]` and
+/// `sumf -= dmin * sumi` in block order and finally adds the eight lanes in
+/// order. Integer sums are exact, so the residue classes can be produced with
+/// `vdotq_s32` (the products are permuted into residue-major order with
+/// `vqtbl2q_s8`) without changing a bit; the floating-point steps below are
+/// deliberately a separate multiply and add (never an FMA) so they round
+/// exactly like the scalar's `+= d * x`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q4_k_n_neon<const N: usize>(
+    bytes: &[u8],
+    blocks: [&[Q8_KBlock]; N],
+) -> [f32; N] {
+    use std::arch::aarch64::*;
+    let n_blocks = blocks[0].len();
+    debug_assert_eq!(bytes.len(), n_blocks * 144);
+    // Output byte j of a permuted group is value (j / 4) + (j % 4) * 8 of the
+    // group, i.e. residue (j / 4) with its four positions in order.
+    let index: [u8; 32] = std::array::from_fn(|j| ((j / 4) + (j % 4) * 8) as u8);
+    let idx_lo = vld1q_u8(index.as_ptr());
+    let idx_hi = vld1q_u8(index.as_ptr().add(16));
+    let mask0f = vdupq_n_u8(0x0f);
+    let mut sums = [[0.0f32; 8]; N];
+    let mut sumf = [0.0f32; N];
+    let wp = bytes.as_ptr();
+    for index in 0..n_blocks {
+        let wb = wp.add(index * 144);
+        let dw = half::f16::from_bits(u16::from_le_bytes([*wb, *wb.add(1)])).to_f32();
+        let dminw = half::f16::from_bits(u16::from_le_bytes([*wb.add(2), *wb.add(3)])).to_f32();
+        // Same 6-bit fields as `scale_min_q4`, unpacked once for all eight
+        // groups and all N tokens instead of 24 calls per block.
+        let (sc8, mn8) = unpack_q4_k_scales(wb.add(4));
+        let quants = wb.add(16);
+        for t in 0..N {
+            let blk = &*blocks[t].as_ptr().add(index);
+            let mut acc_lo = vdupq_n_s32(0);
+            let mut acc_hi = vdupq_n_s32(0);
+            for g in 0..8usize {
+                let scale = sc8[g] as i32;
+                let qbase = (g / 2) * 32;
+                let raw0 = vld1q_u8(quants.add(qbase));
+                let raw1 = vld1q_u8(quants.add(qbase + 16));
+                let (q40, q41) = if g % 2 == 0 {
+                    (vandq_u8(raw0, mask0f), vandq_u8(raw1, mask0f))
+                } else {
+                    (vshrq_n_u8(raw0, 4), vshrq_n_u8(raw1, 4))
+                };
+                let q8p = blk.qs.as_ptr().add(g * 32);
+                let q80 = vld1q_s8(q8p);
+                let q81 = vld1q_s8(q8p.add(16));
+                let w0 = vreinterpretq_s8_u8(q40);
+                let w1 = vreinterpretq_s8_u8(q41);
+                let a_lo = vqtbl2q_s8(int8x16x2_t(q80, q81), idx_lo);
+                let a_hi = vqtbl2q_s8(int8x16x2_t(q80, q81), idx_hi);
+                let b_lo = vqtbl2q_s8(int8x16x2_t(w0, w1), idx_lo);
+                let b_hi = vqtbl2q_s8(int8x16x2_t(w0, w1), idx_hi);
+                let dot_lo = vdotq_s32(vdupq_n_s32(0), a_lo, b_lo);
+                let dot_hi = vdotq_s32(vdupq_n_s32(0), a_hi, b_hi);
+                let sc = vdupq_n_s32(scale as i32);
+                acc_lo = vmlaq_s32(acc_lo, dot_lo, sc);
+                acc_hi = vmlaq_s32(acc_hi, dot_hi, sc);
+            }
+            let mut sumi = 0i32;
+            for g in 0..16usize {
+                sumi += blk.bsums[g] * mn8[g / 2];
+            }
+            let d = dw * blk.d;
+            let dmin = dminw * blk.d;
+            let s_lo = vcvtq_f32_s32(acc_lo);
+            let s_hi = vcvtq_f32_s32(acc_hi);
+            let prev_lo = vld1q_f32(sums[t].as_ptr());
+            let prev_hi = vld1q_f32(sums[t].as_ptr().add(4));
+            vst1q_f32(
+                sums[t].as_mut_ptr(),
+                vaddq_f32(prev_lo, vmulq_n_f32(s_lo, d)),
+            );
+            vst1q_f32(
+                sums[t].as_mut_ptr().add(4),
+                vaddq_f32(prev_hi, vmulq_n_f32(s_hi, d)),
+            );
+            sumf[t] = sumf[t] - dmin * (sumi as f32);
+        }
+    }
+    let mut out = [0.0f32; N];
+    for t in 0..N {
+        let mut s = sumf[t];
+        for lane in 0..8usize {
+            s += sums[t][lane];
+        }
+        out[t] = s;
+    }
+    out
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot_q4_k_2xn_simd<const N: usize>(
@@ -1306,6 +1404,14 @@ unsafe fn dot_q4_k_2xn_simd<const N: usize>(
     [acc0, acc1]
 }
 
+/// `HY_NO_SIMD=1` caches disabled for the process; the dispatch is per row and
+/// token, so this must never touch the environment in the hot path.
+#[cfg(target_arch = "aarch64")]
+fn neon_disabled() -> bool {
+    static NO: OnceLock<bool> = OnceLock::new();
+    *NO.get_or_init(|| std::env::var_os("HY_NO_SIMD").is_some())
+}
+
 fn dot_q4_k_n<const N: usize>(bytes: &[u8], blocks: [&[Q8_KBlock]; N]) -> Result<[f32; N]> {
     if bytes.len() != blocks[0].len() * 144 {
         bail!("invalid Q4_K activated dot size");
@@ -1316,11 +1422,32 @@ fn dot_q4_k_n<const N: usize>(bytes: &[u8], blocks: [&[Q8_KBlock]; N]) -> Result
             return Ok(dot_q4_k_n_simd::<N>(bytes, blocks));
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        if std::arch::is_aarch64_feature_detected!("dotprod") && !neon_disabled() {
+            return Ok(dot_q4_k_n_neon::<N>(bytes, blocks));
+        }
+    }
     let mut out = [0.0f32; N];
     for t in 0..N {
         out[t] = dot_q4_k_scalar(bytes, blocks[t])?;
     }
     Ok(out)
+}
+
+/// Two-row NEON Q4_K dot: both rows use the same block association as
+/// [`dot_q4_k_n_neon`], so each value is bit-identical to the scalar path.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q4_k_2xn_neon<const N: usize>(
+    row0: &[u8],
+    row1: &[u8],
+    blocks: [&[Q8_KBlock]; N],
+) -> [[f32; N]; 2] {
+    [
+        dot_q4_k_n_neon::<N>(row0, blocks),
+        dot_q4_k_n_neon::<N>(row1, blocks),
+    ]
 }
 
 fn dot_q4_k_2xn<const N: usize>(
@@ -1335,6 +1462,12 @@ fn dot_q4_k_2xn<const N: usize>(
     unsafe {
         if simd_level() != SimdLevel::Scalar {
             return Ok(dot_q4_k_2xn_simd::<N>(row0, row1, blocks));
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        if std::arch::is_aarch64_feature_detected!("dotprod") && !neon_disabled() {
+            return Ok(dot_q4_k_2xn_neon::<N>(row0, row1, blocks));
         }
     }
     let mut out = [[0.0f32; N]; 2];
@@ -1532,6 +1665,89 @@ unsafe fn dot_q6_k_2xn_simd<const N: usize>(
     [acc0, acc1]
 }
 
+/// NEON Q6_K dot with the scalar's exact association: one 8-lane residue
+/// accumulator per block, `sums[lane] += d * aux[lane]` in block order, then
+/// the lanes added in order. The 6-bit unpack is built once per row per block
+/// (`q`) and each 16-value sub-block contributes its two-residue sums
+/// multiplied by its signed scale, which is exact integer arithmetic.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q6_k_n_neon<const N: usize>(
+    bytes: &[u8],
+    blocks: [&[Q8_KBlock]; N],
+) -> [f32; N] {
+    use std::arch::aarch64::*;
+    let n_blocks = blocks[0].len();
+    debug_assert_eq!(bytes.len(), n_blocks * 210);
+    let mut sums = [[0.0f32; 8]; N];
+    let mut sumf = [0.0f32; N];
+    let mut q = [0i8; 256];
+    let wp = bytes.as_ptr();
+    for index in 0..n_blocks {
+        let wb = wp.add(index * 210);
+        let ql = wb;
+        let qh = wb.add(128);
+        let scales = wb.add(192);
+        let dw = half::f16::from_bits(u16::from_le_bytes([*wb.add(208), *wb.add(209)])).to_f32();
+        for position in 0..256usize {
+            let half = position / 128;
+            let within = position % 128;
+            let lane = within % 32;
+            let quadrant = within / 32;
+            let ql_index = half * 64 + if quadrant % 2 == 0 { lane } else { lane + 32 };
+            let qh_index = half * 32 + lane;
+            let low = if quadrant < 2 {
+                *ql.add(ql_index) & 0x0f
+            } else {
+                *ql.add(ql_index) >> 4
+            };
+            let high_shift = quadrant * 2;
+            let bits = (*qh.add(qh_index) >> high_shift) & 3;
+            q[position] = ((low | (bits << 4)) as i8) - 32;
+        }
+        for t in 0..N {
+            let blk = &*blocks[t].as_ptr().add(index);
+            let mut acc_lo = vdupq_n_s32(0);
+            let mut acc_hi = vdupq_n_s32(0);
+            for sub in 0..16usize {
+                let scale = *scales.add(sub) as i8 as i32;
+                let qv = vld1q_s8(q.as_ptr().add(sub * 16));
+                let xv = vld1q_s8(blk.qs.as_ptr().add(sub * 16));
+                // positions 0..7 and 8..15; residue r = r and r+8.
+                let a = vmull_s8(vget_low_s8(qv), vget_low_s8(xv));
+                let b = vmull_s8(vget_high_s8(qv), vget_high_s8(xv));
+                let s16 = vaddq_s16(a, b);
+                let sc = vdupq_n_s32(scale);
+                acc_lo = vmlaq_s32(acc_lo, vmovl_s16(vget_low_s16(s16)), sc);
+                acc_hi = vmlaq_s32(acc_hi, vmovl_s16(vget_high_s16(s16)), sc);
+            }
+            let d = dw * blk.d;
+            let s_lo = vcvtq_f32_s32(acc_lo);
+            let s_hi = vcvtq_f32_s32(acc_hi);
+            let prev_lo = vld1q_f32(sums[t].as_ptr());
+            let prev_hi = vld1q_f32(sums[t].as_ptr().add(4));
+            vst1q_f32(
+                sums[t].as_mut_ptr(),
+                vaddq_f32(prev_lo, vmulq_n_f32(s_lo, d)),
+            );
+            vst1q_f32(
+                sums[t].as_mut_ptr().add(4),
+                vaddq_f32(prev_hi, vmulq_n_f32(s_hi, d)),
+            );
+            let _ = &mut sumf[t];
+        }
+    }
+    let mut out = [0.0f32; N];
+    for t in 0..N {
+        let mut s = sumf[t];
+        for lane in 0..8usize {
+            s += sums[t][lane];
+        }
+        out[t] = s;
+    }
+    out
+}
+
 fn dot_q6_k_n<const N: usize>(bytes: &[u8], blocks: [&[Q8_KBlock]; N]) -> Result<[f32; N]> {
     if bytes.len() != blocks[0].len() * 210 {
         bail!("invalid Q6_K activated dot size");
@@ -1542,11 +1758,31 @@ fn dot_q6_k_n<const N: usize>(bytes: &[u8], blocks: [&[Q8_KBlock]; N]) -> Result
             return Ok(dot_q6_k_n_simd::<N>(bytes, blocks));
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        if std::arch::is_aarch64_feature_detected!("neon") && !neon_disabled() {
+            return Ok(dot_q6_k_n_neon::<N>(bytes, blocks));
+        }
+    }
     let mut out = [0.0f32; N];
     for t in 0..N {
         out[t] = dot_q6_k_scalar(bytes, blocks[t])?;
     }
     Ok(out)
+}
+
+/// Two-row NEON Q6_K dot (both rows use the scalar association).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q6_k_2xn_neon<const N: usize>(
+    row0: &[u8],
+    row1: &[u8],
+    blocks: [&[Q8_KBlock]; N],
+) -> [[f32; N]; 2] {
+    [
+        dot_q6_k_n_neon::<N>(row0, blocks),
+        dot_q6_k_n_neon::<N>(row1, blocks),
+    ]
 }
 
 fn dot_q6_k_2xn<const N: usize>(
@@ -1561,6 +1797,12 @@ fn dot_q6_k_2xn<const N: usize>(
     unsafe {
         if simd_level() != SimdLevel::Scalar {
             return Ok(dot_q6_k_2xn_simd::<N>(row0, row1, blocks));
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        if std::arch::is_aarch64_feature_detected!("neon") && !neon_disabled() {
+            return Ok(dot_q6_k_2xn_neon::<N>(row0, row1, blocks));
         }
     }
     let mut out = [[0.0f32; N]; 2];
@@ -4065,5 +4307,133 @@ mod tests {
         let ref_0 = quantize_q8_0_block_scalar(&vals32);
         assert_eq!(got_0.qs, ref_0.qs);
         assert_eq!(got_0.d, ref_0.d);
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_q4k_tests {
+    use super::*;
+
+    fn rng(state: &mut u32) -> u8 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*state >> 24) as u8
+    }
+
+    #[test]
+    fn neon_q4k_matches_scalar_bit_for_bit() {
+        assert!(
+            std::arch::is_aarch64_feature_detected!("dotprod"),
+            "dotprod not detected"
+        );
+        let mut state = 0x1234_5678u32;
+        for n in [1usize, 4] {
+            for _ in 0..32 {
+                let n_blocks = 8usize;
+                let mut bytes = vec![0u8; n_blocks * 144];
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = rng(&mut state);
+                }
+                for blk in 0..n_blocks {
+                    let w = &mut bytes[blk * 144..(blk + 1) * 144];
+                    // finite f16 d/dmin: 0.5 and 0.25
+                    w[0] = 0x00;
+                    w[1] = 0x38;
+                    w[2] = 0x00;
+                    w[3] = 0x34;
+                }
+                let blocks: Vec<Q8_KBlock> = (0..n)
+                    .map(|t| {
+                        let mut blk = Q8_KBlock::ZERO;
+                        for q in blk.qs.iter_mut() {
+                            *q = rng(&mut state) as i8;
+                        }
+                        for s in blk.bsums.iter_mut() {
+                            *s = rng(&mut state) as i32 - 128;
+                        }
+                        blk.d = 0.001 * (t as f32 + 1.0);
+                        blk
+                    })
+                    .collect();
+                let refs: Vec<&[Q8_KBlock]> = blocks.iter().map(std::slice::from_ref).collect();
+                match n {
+                    1 => {
+                        let want = dot_q4_k_scalar(&bytes, refs[0]).unwrap();
+                        let got = unsafe {
+                            dot_q4_k_n_neon::<1>(&bytes, [refs[0]])
+                        }[0];
+                        assert_eq!(want.to_bits(), got.to_bits(), "N=1");
+                    }
+                    _ => {
+                        let want0 = dot_q4_k_scalar(&bytes, refs[0]).unwrap();
+                        let want1 = dot_q4_k_scalar(&bytes, refs[1]).unwrap();
+                        let want2 = dot_q4_k_scalar(&bytes, refs[2]).unwrap();
+                        let want3 = dot_q4_k_scalar(&bytes, refs[3]).unwrap();
+                        let got = unsafe {
+                            dot_q4_k_n_neon::<4>(&bytes, [refs[0], refs[1], refs[2], refs[3]])
+                        };
+                        assert_eq!(want0.to_bits(), got[0].to_bits(), "N=4 t0");
+                        assert_eq!(want1.to_bits(), got[1].to_bits(), "N=4 t1");
+                        assert_eq!(want2.to_bits(), got[2].to_bits(), "N=4 t2");
+                        assert_eq!(want3.to_bits(), got[3].to_bits(), "N=4 t3");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_q6k_tests {
+    use super::*;
+
+    fn rng(state: &mut u32) -> u8 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*state >> 24) as u8
+    }
+
+    #[test]
+    fn neon_q6k_matches_scalar_bit_for_bit() {
+        let mut state = 0x9e37_79b9u32;
+        for n in [1usize, 4] {
+            for _ in 0..32 {
+                let n_blocks = 6usize;
+                let mut bytes = vec![0u8; n_blocks * 210];
+                for b in bytes.iter_mut() {
+                    *b = rng(&mut state);
+                }
+                for blk in 0..n_blocks {
+                    let w = &mut bytes[blk * 210..(blk + 1) * 210];
+                    w[208] = 0x00;
+                    w[209] = 0x3c; // d = 1.0
+                }
+                let blocks: Vec<Q8_KBlock> = (0..n)
+                    .map(|t| {
+                        let mut blk = Q8_KBlock::ZERO;
+                        for q in blk.qs.iter_mut() {
+                            *q = rng(&mut state) as i8;
+                        }
+                        for s in blk.bsums.iter_mut() {
+                            *s = rng(&mut state) as i32 - 128;
+                        }
+                        blk.d = 0.001 * (t as f32 + 1.0);
+                        blk
+                    })
+                    .collect();
+                let refs: Vec<&[Q8_KBlock]> = blocks.iter().map(std::slice::from_ref).collect();
+                if n == 1 {
+                    let want = dot_q6_k_scalar(&bytes, refs[0]).unwrap();
+                    let got = unsafe { dot_q6_k_n_neon::<1>(&bytes, [refs[0]]) }[0];
+                    assert_eq!(want.to_bits(), got.to_bits(), "N=1");
+                } else {
+                    let got = unsafe {
+                        dot_q6_k_n_neon::<4>(&bytes, [refs[0], refs[1], refs[2], refs[3]])
+                    };
+                    for t in 0..4 {
+                        let want = dot_q6_k_scalar(&bytes, refs[t]).unwrap();
+                        assert_eq!(want.to_bits(), got[t].to_bits(), "N=4 t{t}");
+                    }
+                }
+            }
+        }
     }
 }

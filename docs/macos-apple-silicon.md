@@ -55,6 +55,36 @@ quality one (`Q4_K_M` differs from `Q8_0` by the usual quantization drift).
   default because it changes the low bits of the logits and can flip a word
   ("pick up" vs "buy"), which violates the project's output-alignment rule.
 
+## The NEON Q4_K/Q6_K dots (roadmap #2, landed)
+
+`cpu_simd.rs` had AVX2/VNNI kernels only, so an M-series CPU ran the scalar
+`dot_q4_k_scalar` / `dot_q6_k_scalar` loops. `dot_q4_k_n_neon` /
+`dot_q6_k_n_neon` (and their `2xn` forms, used by the single-token FFN) now
+mirror the scalar association exactly:
+
+* the integer part is a residue-class dot (`position % 8`), produced with
+  `vdotq_s32` after a `vqtbl2q_s8` permute (Q4_K) or two `vmull_s8` + a
+  half-add (Q6_K, per 16-value sub-block), with the 6-bit scale applied inside
+  the integer sum;
+* the float part is `sums[lane] += d * aux[lane]` and `sumf -= dmin * sumi`
+  in block order, as a separate multiply and add (never an FMA), then the
+  lanes added in order.
+
+Random-block unit tests (`neon_q4k_*` / `neon_q6k_*`) assert `to_bits()`
+equality against the scalar functions for N = 1 and 4, and three translations
+are byte-identical between the NEON path, `HY_NO_SIMD=1`, and the wgpu GEMM.
+
+`Hy-MT3-1.8B-Q4_K_M`, 128-token prompt, 16 generated, warm:
+
+| backend | prefill tok/s | decode tok/s |
+|---|---:|---:|
+| cpu, scalar (`HY_NO_SIMD=1`) | 8.3 | 5.8 |
+| **cpu, NEON** | **42.5** | **10.5** |
+
+The CPU prefill is now faster than wgpu's 35.7 on this Mac. `Q8_0` stays on
+the LLVM-vectorized scalar loop (already 151.9/43.7); the NEON dispatch is
+Q4_K/Q6_K only.
+
 ## Why the CPU wins for `Q8_0`
 
 The Q8 block layout is 32 values + one `f16` scale, so a scalar dot is a
