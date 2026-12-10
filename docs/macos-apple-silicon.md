@@ -14,6 +14,8 @@ P104-100/Vulkan machine the kernels were tuned on. Everything below is a
 | `Hy-MT3-1.8B-Q4_K_M` | cpu | 8.7 | 6.4 |
 | `Hy-MT3-1.8B-Q8_0` | wgpu (Metal) | 27.8 | 22.8 |
 | `Hy-MT3-1.8B-Q8_0` | **cpu** | **151.9** | **43.7** |
+| `Hy-MT3-7B-IQ2` | wgpu (Metal) | 10.6 | 9.3 |
+| `Hy-MT3-7B-IQ2` | cpu | 2.4 | 2.6 |
 
 `Q8_0` on the CPU is the fastest configuration on this Mac today: **5.5x the
 GPU's prefill and 1.9x its decode**. The same weights through the CPU and GPU
@@ -27,13 +29,13 @@ quality one (`Q4_K_M` differs from `Q8_0` by the usual quantization drift).
   ~29 ms/token because the kernel is **compute-bound at ~125 GFLOP/s**
   (Q4_K) / ~100 GFLOP/s (Q8) — 3-4% of this GPU's measured 3.25 TFLOP/s f32
   peak, against ~1 TFLOP/s the same kernel reaches on the P104.
-* Decode is **not** bandwidth-bound on this GPU: `Q4_K_M` (1.35 GB of weights
-  per token) and `Q8_0` (1.91 GB) both take ~46 ms/token (~21 tok/s). A token
-  records ~290 dispatches (28 layers x 10 ops), and a single dispatch costs
-  ~42 us on this Metal stack (measured with the cohere engine's micro
-  benchmark), so ~12 ms of the 46 is dispatch latency and the rest is the GEMV
-  streaming at ~40 GB/s. The same GPU sustains ~90 GB/s in the cohere engine,
-  so the kernel, not the memory, is the gap.
+* Decode streams at **~40 GB/s** on this GPU: `Q8_0` moves 1.91 GB/token in
+  ~46 ms (41 GB/s) and `7B-IQ2` 3.87 GB in ~107 ms (36 GB/s). `Q4_K_M`'s
+  1.35 GB takes the same ~46 ms as `Q8_0`, i.e. 29 GB/s — so that pair was a
+  coincidence, not a fixed cost. The same GPU sustains ~90 GB/s in the
+  cohere engine, so the GEMV's memory path, not the dispatch count, is the
+  gap. (A token records ~290 dispatches at ~42 us each, about 12 ms, which
+  fits inside the 46 without explaining it.)
 * Shrinking the activation staging tile (`HY_TILE_BLOCKS=16/32`) changes
   nothing, and the subgroup reduction path adds ~2% — both ruled out.
 * Forcing the matrix-vector path for prefill (`HY_NO_GEMM=1`) is **1.46x faster**
