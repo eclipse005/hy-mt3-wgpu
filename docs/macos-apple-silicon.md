@@ -64,6 +64,26 @@ operations per weight — which is why the same CPU drops to 8.7/6.4 tok/s on
 `Q4_K_M` (its SIMD kernels are AVX2/VNNI only, so an M-series CPU runs the
 scalar path).
 
+### What is order-locked, and what is not
+
+`HY_GEMM_PAD` only changes padding, so it is free to retune (and measured
+neutral). The two remaining ideas are not free:
+
+* **Decode row map.** A row's result is 16 partial sums (8 warps x 2 halves)
+  tree-reduced in a fixed order. A 32-lane-per-row map changes which terms each
+  partial sums, so the last bits move -- the same class of change as
+  `HY_NO_GEMM`, which is **1.46x faster** (52.1 vs 35.7 prefill tok/s, 21.8 vs
+  20.7 decode) but flips a word on the gate ("pick up" vs "buy"). The plain
+  sentence used in `README` happens to match under both, so a small smoke test
+  is not a gate.
+* **Prefill microkernel.** BM/BT/thread-map changes keep each output's K order
+  (those are bit-identical in principle), but every measured variant -- shared
+  stride, split-K, subgroup reduction, staging tile -- is neutral, so the 3-4%
+  of peak is the dequant+dot inner loop itself, not the geometry.
+
+So the fast path already exists (`HY_NO_GEMM=1`); using it is an
+output-alignment decision, not a kernel tweak.
+
 ## Roadmap (in order of expected gain)
 
 1. **Metal GEMM tile retune** (bit-identical if the K traversal stays in
