@@ -2222,6 +2222,16 @@ const DECODE_REDUCE_SUBGROUP: &str = r"        var sum = partial[lid];
 /// 实际由 naga Capabilities::SUBGROUP 门控，wgpu 从设备的 Features::SUBGROUP
 /// 推导该 capability（见 device.rs 的 required_features）。
 fn decode_reduction(body: String, subgroups: bool) -> String {
+    // `HY_TILE_BLOCKS=n` shrinks the per-tile activation staging (n <= 64, the
+    // x_smem capacity). The block order, lane map and reduction are untouched,
+    // so this only trades barrier count against workgroup residency.
+    let body = match std::env::var("HY_TILE_BLOCKS").ok().and_then(|v| v.parse::<u32>().ok()) {
+        Some(n) if (8..=64).contains(&n) => body.replace(
+            "const TILE_BLOCKS: u32 = 64u;",
+            &format!("const TILE_BLOCKS: u32 = {n}u;"),
+        ),
+        _ => body,
+    };
     if !subgroups {
         return body;
     }

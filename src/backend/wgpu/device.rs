@@ -298,10 +298,16 @@ impl WgpuCore {
         // WG_SIZE/16）。wgpu 30 的 Limits 没有 min/max_subgroup_size 字段，尺寸
         // 在 AdapterInfo 上；required_limits 无需额外字段。
         let adapter_features = adapter.features();
+        // wgpu reports Metal's subgroup range conservatively as 4..64, so the
+        // portable `min >= 16` gate disabled every subgroup kernel on Apple
+        // silicon even though a simdgroup is 32 lanes wide. `HY_SUBGROUPS=1`
+        // opts in on such adapters (the shuffles used are deltas 1..8, which
+        // stay inside any 8-lane-or-wider subgroup).
+        let subgroup_override = std::env::var_os("HY_SUBGROUPS").is_some();
         let subgroups = std::env::var_os("HY_NO_SUBGROUP").is_none()
             && adapter_features.contains(wgpu::Features::SUBGROUP)
-            && info.subgroup_min_size >= 16
-            && info.subgroup_max_size <= 64;
+            && ((info.subgroup_min_size >= 16 && info.subgroup_max_size <= 64)
+                || subgroup_override);
         let mut required_features = wgpu::Features::empty();
         if profile {
             required_features |=

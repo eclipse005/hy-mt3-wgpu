@@ -1045,6 +1045,15 @@ impl LinearGroup {
         let no_gemm = self.core.no_gemm;
         let mmvq = if no_gemm { None } else { self.mmvq_pipeline() };
         let gemm = if no_gemm { None } else { self.gemm_pipeline() };
+        if std::env::var_os("HY_DEBUG_PATHS").is_some() {
+            static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                eprintln!(
+                    "hy: linear {} tokens={} gemm={} mmvq={} chunks={}",
+                    self.quant, tokens, gemm.is_some(), mmvq.is_some(), self.chunks.len()
+                );
+            }
+        }
 
         for chunk in &self.chunks {
             let rows = chunk.rows as u32;

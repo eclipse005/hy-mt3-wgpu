@@ -27,9 +27,15 @@ quality one (`Q4_K_M` differs from `Q8_0` by the usual quantization drift).
   ~29 ms/token because the kernel is **compute-bound at ~125 GFLOP/s**
   (Q4_K) / ~100 GFLOP/s (Q8) — 3-4% of this GPU's measured 3.25 TFLOP/s f32
   peak, against ~1 TFLOP/s the same kernel reaches on the P104.
-* Decode reads 1.35 GB (Q4) / 1.91 GB (Q8) of weights per token at ~29-40 GB/s.
-  The M4's GPU can sustain ~90 GB/s on a GEMV (measured with the
-  cohere-transcribe engine), so there is a ~2-3x headroom there as well.
+* Decode is **not** bandwidth-bound on this GPU: `Q4_K_M` (1.35 GB of weights
+  per token) and `Q8_0` (1.91 GB) both take ~46 ms/token (~21 tok/s). A token
+  records ~290 dispatches (28 layers x 10 ops), and a single dispatch costs
+  ~42 us on this Metal stack (measured with the cohere engine's micro
+  benchmark), so ~12 ms of the 46 is dispatch latency and the rest is the GEMV
+  streaming at ~40 GB/s. The same GPU sustains ~90 GB/s in the cohere engine,
+  so the kernel, not the memory, is the gap.
+* Shrinking the activation staging tile (`HY_TILE_BLOCKS=16/32`) changes
+  nothing, and the subgroup reduction path adds ~2% — both ruled out.
 * Forcing the matrix-vector path for prefill (`HY_NO_GEMM=1`) is **1.46x faster**
   (52 vs 35 tok/s) than the GEMM kernel on Metal, which is the clearest sign
   that the fix is in the kernel, not in the dispatch logic. It is not the
