@@ -16,6 +16,8 @@ P104-100/Vulkan machine the kernels were tuned on. Everything below is a
 | `Hy-MT3-1.8B-Q8_0` | **cpu** | **151.9** | **43.7** |
 | `Hy-MT3-7B-IQ2` | wgpu (Metal) | 10.6 | 9.3 |
 | `Hy-MT3-7B-IQ2` | cpu | 2.4 | 2.6 |
+| `Hy-MT3-7B-Q4_K_M` | wgpu (Metal) | 8.2 | 9.5 |
+| `Hy-MT3-7B-Q4_K_M` | cpu | 1.6 | 1.7 |
 
 `Q8_0` on the CPU is the fastest configuration on this Mac today: **5.5x the
 GPU's prefill and 1.9x its decode**. The same weights through the CPU and GPU
