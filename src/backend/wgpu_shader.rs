@@ -739,6 +739,21 @@ pub fn gemm_q4k_shader_source() -> String {
     );
     push_q8_gemm_bk32_stores(&mut s);
     s.push_str("    }\n");
+    // Applying a smaller/larger shared stride changes only padding, never a
+    // value; the NVIDIA-tuned 66 (66 % 8 = 2) can be re-derived for Apple's
+    // 32-lane SIMD. `HY_GEMM_PAD` is the A/B hook.
+    let pad: u32 = std::env::var("HY_GEMM_PAD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(66);
+    if pad != 66 {
+        s = s.replace("66u", &format!("{pad}u"));
+        s = s.replace("132u", &format!("{}u", pad * 2));
+        s = s.replace(
+            "array<vec4<u32>, 264>",
+            &format!("array<vec4<u32>, {}>", pad * 4),
+        );
+    }
     s
 }
 

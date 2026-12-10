@@ -40,6 +40,15 @@ quality one (`Q4_K_M` differs from `Q8_0` by the usual quantization drift).
   fits inside the 46 without explaining it.)
 * Shrinking the activation staging tile (`HY_TILE_BLOCKS=16/32`) changes
   nothing, and the subgroup reduction path adds ~2% — both ruled out.
+* The shared-memory **stride is not the Metal limiter either**. The Q4_K
+  prefill GEMM's 66-vec4 stride was re-derived for Apple's 32-lane SIMD as
+  `HY_GEMM_PAD=64/65/66/68/72/80` (pure padding — the values, and therefore
+  the translation, are untouched): 35.69–35.96 prefill and 20.64–21.29 decode
+  tok/s, all inside the run noise. `HY_NO_SPLITK=1` (36.10/20.66),
+  `HY_NO_SUBGROUP=1` (35.89/20.63) and `HY_TILE_BLOCKS=16` (35.65/21.15) are
+  likewise neutral; `HY_NO_DP4A=1` collapses to 12.00/8.66, so the dp4a dot is
+  doing the work. The prefill's 3–4% of peak is the dequant+dot microkernel
+  itself; a bank-geometry retune cannot reach the 1 TFLOP/s target.
 * Forcing the matrix-vector path for prefill (`HY_NO_GEMM=1`) is **1.46x faster**
   (52 vs 35 tok/s) than the GEMM kernel on Metal, which is the clearest sign
   that the fix is in the kernel, not in the dispatch logic. It is not the
