@@ -114,7 +114,10 @@ neutral). The two remaining ideas are not free:
   one-to-one on eight rg16 loads, separate weight/activation shared strides,
   same per-output K-block and sub-block scale order) measured **35.66-35.68
   prefill / 20.63-20.66 decode** against 35.7/20.5, with a byte-identical
-  translation. The extra row parallelism buys nothing.
+  translation. The extra row parallelism buys nothing. Vectorising the m-term
+  -- four scalar f32 mul+sub per row per token become one vec4 multiply and
+  subtract per four tokens, the same per-component operations -- measured
+  34.9-35.1 prefill against 35.7 and was reverted (translation identical).
 
 So the fast path already exists (`HY_NO_GEMM=1`); using it is an
 output-alignment decision, not a kernel tweak.
