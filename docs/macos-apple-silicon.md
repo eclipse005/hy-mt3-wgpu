@@ -94,6 +94,22 @@ operations per weight — which is why the same CPU drops to 8.7/6.4 tok/s on
 `Q4_K_M` (its SIMD kernels are AVX2/VNNI only, so an M-series CPU runs the
 scalar path).
 
+### The decode dispatch audit (rope fusion)
+
+The single-token layer is ten dispatches: `qkv, rope_q, rope_kv, attn, o,
+res_ffn, gate_up, silu, down, res_next`. The activation quantize is already
+fused into the residual/silu kernels (`record_prequantized`), so every linear
+but layer 0's `qkv` skips its quantize dispatch; layer 0's is one extra
+dispatch per token (~0.04 ms).
+
+Fusing `rope_q` and `rope_kv` (24 dispatches/token) into one kernel was built
+and validated: the fused kernel writes bit-identical query and KV buffers
+against the two originals at the model's dims (16 heads, 4 KV heads, head_dim
+128), and the full model translation is byte-identical. It is still **slower**
+-- 19.60 against 20.01 decode tok/s, fused winning 1 of 6 interleaved pairs --
+because the combined pipeline carries both branches' register/branch footprint
+while the two specialised kernels keep their occupancy. Reverted.
+
 ### What is order-locked, and what is not
 
 `HY_GEMM_PAD` only changes padding, so it is free to retune (and measured
