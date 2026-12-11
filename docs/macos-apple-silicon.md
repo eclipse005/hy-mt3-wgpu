@@ -114,7 +114,10 @@ neutral). The two remaining ideas are not free:
   one-to-one on eight rg16 loads, separate weight/activation shared strides,
   same per-output K-block and sub-block scale order) measured **35.66-35.68
   prefill / 20.63-20.66 decode** against 35.7/20.5, with a byte-identical
-  translation. The extra row parallelism buys nothing. Vectorising the m-term
+  translation. The extra row parallelism buys nothing. The same 128-row map on
+  Q6_K (`down_proj`, the last K-quant shader on the 64-row tile) measured
+  34.8-34.9 against 34.7-35.1 for the 64-row form in the same session -- also
+  neutral. Vectorising the m-term
   -- four scalar f32 mul+sub per row per token become one vec4 multiply and
   subtract per four tokens, the same per-component operations -- measured
   34.9-35.1 prefill against 35.7 and was reverted (translation identical).
