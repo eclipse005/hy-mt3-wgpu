@@ -110,6 +110,18 @@ against the two originals at the model's dims (16 heads, 4 KV heads, head_dim
 because the combined pipeline carries both branches' register/branch footprint
 while the two specialised kernels keep their occupancy. Reverted.
 
+### The decode 32-row grouping (neutral)
+
+The Q4_K single-token decode kernel maps 16 rows per workgroup (2 lanes per
+row, 8 warps) and reduces each row's 16 partial sums with a fixed stride
+8/4/2/1 tree. Grouping two rg16 row groups into one 32-row workgroup keeps
+that map and tree exactly — the two passes use the same lanes and partial
+slots, and the x staging tile is filled once for both — so the translation
+stays byte-identical. It is still slightly slower: 20.04 against 20.31 decode
+tok/s (median of six interleaved pairs, 32-row winning 2/6). Halving the
+workgroup count halves the number of resident row groups, so the doubled work
+per group does not buy any extra latency hiding. Reverted.
+
 ### What is order-locked, and what is not
 
 `HY_GEMM_PAD` only changes padding, so it is free to retune (and measured
